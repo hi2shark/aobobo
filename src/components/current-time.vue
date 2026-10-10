@@ -16,7 +16,11 @@
           <span class="current-time__colon">:</span>
           <span>{{ currentMinute }}</span>
         </div>
-        <div class="current-time__seconds-block" aria-label="当前秒数">
+        <div
+          class="current-time__seconds-block"
+          :class="{ 'is-swapped': secondRingSwapped }"
+          aria-label="当前秒数"
+        >
           <span class="current-time__seconds-label">SEC</span>
           <span class="current-time__seconds-value">{{ currentSecond }}</span>
         </div>
@@ -62,6 +66,7 @@ const currentSecond = ref('--');
 const currentDate = ref('----/--/--');
 const currentWeekday = ref('--');
 const currentSecondProgress = ref('0%');
+const secondRingSwapped = ref(false);
 
 let timer = null;
 
@@ -93,6 +98,7 @@ function updateTime() {
   currentDate.value = date.format('YYYY.MM.DD');
   currentWeekday.value = WEEKDAYS[now.getDay()];
   currentSecondProgress.value = `${Math.round((now.getSeconds() / 59) * 100)}%`;
+  secondRingSwapped.value = now.getMinutes() % 2 === 1;
 }
 
 onMounted(() => {
@@ -278,6 +284,14 @@ onUnmounted(() => {
     rgba(154, 169, 191, 0.16) 0
   );
   opacity: 0.28;
+}
+
+.current-time__seconds-block.is-swapped::before {
+  background: conic-gradient(
+    from -90deg,
+    rgba(154, 169, 191, 0.16) var(--current-time-second-progress),
+    rgba(var(--accent-primary-rgb), 0.72) 0
+  );
 }
 
 .current-time__seconds-block::after {

@@ -80,7 +80,10 @@
               <strong>{{ serverCount.offline }}</strong>
             </span>
           </div>
-          <template v-if="displayGroups.length > 1">
+          <div
+            v-if="displayGroups.length > 1"
+            class="group-jump-scroller"
+          >
             <span class="groups-bar-divider" aria-hidden="true" />
             <button
               v-for="(group, index) in displayGroups"
@@ -93,7 +96,7 @@
               <span class="group-jump-chip__name">{{ group.label }}</span>
               <span class="group-jump-chip__count">{{ group.servers.length }}</span>
             </button>
-          </template>
+          </div>
           <div v-if="isFiltered" class="summary-filter-hint">
             <span class="summary-matched">{{ matchedCount }} 条匹配</span>
             <button
@@ -453,9 +456,9 @@ onUnmounted(() => {
 .summary-badges {
   display: flex;
   align-items: center;
+  flex: 0 0 auto;
   flex-wrap: wrap;
   gap: 4px 14px;
-  min-width: 0;
 }
 
 /* 汇总为纯文本样式，与右侧可点击的分组 chips 区分 */
@@ -497,8 +500,8 @@ onUnmounted(() => {
 .summary-filter-hint {
   display: inline-flex;
   align-items: center;
+  flex: 0 0 auto;
   gap: 8px;
-  min-width: 0;
   margin-left: auto;
 }
 
@@ -672,8 +675,16 @@ onUnmounted(() => {
   align-items: center;
   flex-wrap: nowrap;
   gap: 6px;
-  overflow-x: auto;
   padding: 2px 2px 2px 0;
+}
+
+.group-jump-scroller {
+  display: flex;
+  align-items: center;
+  flex: 1 1 auto;
+  min-width: 0;
+  gap: 6px;
+  overflow-x: auto;
   scrollbar-width: none;
 
   &::-webkit-scrollbar {
@@ -913,6 +924,34 @@ onUnmounted(() => {
   .all-hosts-modal__body {
     gap: 12px;
     padding: 2px 8px 8px 0;
+  }
+
+  .all-hosts-modal__groups-bar {
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    overflow: visible;
+  }
+
+  .summary-badges {
+    flex: 1 1 auto;
+    min-width: 0;
+    order: 1;
+  }
+
+  .summary-filter-hint {
+    flex: 0 0 auto;
+    order: 2;
+    margin-left: 0;
+  }
+
+  .group-jump-scroller {
+    flex: 1 1 100%;
+    order: 3;
+  }
+
+  .groups-bar-divider {
+    display: none;
   }
 }
 </style>
