@@ -137,7 +137,6 @@ const props = defineProps({
 });
 
 const RESOURCE_HISTORY_PERIOD_KEY = 'aobobo_resource_history_period';
-const NO_SWAP_TEXT = 'no swap';
 const METRIC_KEYS = [
   'cpu',
   'memory',
@@ -223,17 +222,20 @@ const historyCards = computed(() => {
   const memTotalBytes = Number(props.info?.Host?.MemTotal);
   const swapTotalBytes = Number(props.info?.Host?.SwapTotal);
   const diskTotalBytes = Number(props.info?.Host?.DiskTotal);
-  const memSwapSeries = buildAlignedSeries([{
-    metric: 'memory',
-    name: '内存',
-    color: SERIES_COLORS.memory,
-    totalBytes: memTotalBytes,
-  }, {
-    metric: 'swap',
-    name: '交换',
-    color: SERIES_COLORS.swap,
-    totalBytes: swapTotalBytes,
-  }]);
+  const memSwapSeries = buildAlignedSeries([
+    {
+      metric: 'memory',
+      name: '内存',
+      color: SERIES_COLORS.memory,
+      totalBytes: memTotalBytes,
+    },
+    ...(hasSwap ? [{
+      metric: 'swap',
+      name: '交换',
+      color: SERIES_COLORS.swap,
+      totalBytes: swapTotalBytes,
+    }] : []),
+  ]);
   const netSpeedSeries = buildAlignedSeries([{
     metric: 'net_in_speed',
     name: '上传',
@@ -299,7 +301,7 @@ const historyCards = computed(() => {
     chartConfig: getPercentChartConfig(),
   }), createMetricCard({
     key: 'memory_swap',
-    title: '内存 / 交换',
+    title: hasSwap ? '内存 / 交换' : '内存',
     metricRows: [
       createMetricRow({
         key: 'memory',
@@ -308,19 +310,18 @@ const historyCards = computed(() => {
         detail: formatTotalDetail(memTotalBytes),
         color: SERIES_COLORS.memory,
       }),
-      createMetricRow({
+      ...(hasSwap ? [createMetricRow({
         key: 'swap',
         label: '交换',
-        value: hasSwap ? formatBinaryText(props.info?.State?.SwapUsed) : NO_SWAP_TEXT,
-        detail: hasSwap ? formatTotalDetail(swapTotalBytes) : '',
+        value: formatBinaryText(props.info?.State?.SwapUsed),
+        detail: formatTotalDetail(swapTotalBytes),
         color: SERIES_COLORS.swap,
-        muted: !hasSwap,
-      }),
+      })] : []),
     ],
     series: memSwapSeries,
     chartConfig: getUsageChartConfig({
       memory: memTotalBytes,
-      swap: swapTotalBytes,
+      ...(hasSwap ? { swap: swapTotalBytes } : {}),
     }),
   }), createSummaryCard({
     key: 'disk',

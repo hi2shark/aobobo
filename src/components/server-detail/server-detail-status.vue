@@ -349,10 +349,20 @@ function progressStyle(item) {
   }
 
   .resource-body {
-    gap: 5px;
+    gap: 4px;
+  }
+
+  .resource-main {
+    flex-direction: row;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
   }
 
   .resource-value {
+    min-width: 0;
+
     .resource-main-value {
       font-size: 15px;
     }
@@ -363,6 +373,11 @@ function progressStyle(item) {
   }
 
   .resource-capacity {
+    width: auto;
+    flex: 0 1 auto;
+    justify-content: flex-end;
+    margin-left: auto;
+    text-align: right;
     font-size: 10px;
   }
 
