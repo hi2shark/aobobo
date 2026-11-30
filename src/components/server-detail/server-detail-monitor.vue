@@ -170,6 +170,7 @@ import { isTsdbEnabled, hasTsdb } from '@/utils/tsdb';
 import LineChart from '@/components/charts/line.vue';
 import DetailPanel from '@/components/server-detail/detail-panel.vue';
 import {
+  buildMonitorTimeline,
   getThreshold,
   getLineColor,
 } from '@/composables/server-monitor';
@@ -266,118 +267,87 @@ const monitorChartType = computed(() => {
 });
 
 const nowServerTime = computed(() => store.state.serverTime || Date.now());
+const nowMinuteTime = computed(() => Math.floor(nowServerTime.value / 60000) * 60000);
 const isLongPeriod = computed(() => minute.value === 10080 || minute.value === 43200);
-const acceptShowTime = computed(() => {
-  const minuteFloor = Math.floor(nowServerTime.value / 60000);
-  return (minuteFloor - minute.value) * 60000;
-});
+const acceptShowTime = computed(() => nowMinuteTime.value - minute.value * 60000);
 
 const monitorChartData = computed(() => {
   const cateList = [];
-  const cateMap = {};
   const dateSet = new Set();
   let valueList = [];
   monitorData.value.forEach((i) => {
-    const dateMap = new Map();
     const {
       monitor_name: monitorName,
       monitor_id: monitorId,
       created_at: createdAt,
       avg_delay: avgDelayList,
     } = i;
-    if (!cateMap[monitorName]) {
-      cateMap[monitorName] = {
-        id: monitorId,
-      };
-    }
-    const cateDelayMap = new Map();
-    const cateAcceptTimeMap = new Map();
-    const cateCreateTime = new Set();
 
-    const isPeriodRange = isLongPeriod.value;
-
-    let earliestTimestamp = nowServerTime.value;
-    createdAt.forEach((time, index) => {
-      if (time < earliestTimestamp) {
-        earliestTimestamp = time;
-      }
-      const status = isPeriodRange || time >= acceptShowTime.value;
-
-      if (status) {
-        cateAcceptTimeMap.set(time, avgDelayList[index]);
-      }
+    const timeline = buildMonitorTimeline({
+      createdAt,
+      avgDelayList,
+      acceptShowTime: acceptShowTime.value,
+      nowTime: nowMinuteTime.value,
+      isPeriodRange: isLongPeriod.value,
     });
 
-    const actualStartTime = isPeriodRange
-      ? earliestTimestamp
-      : Math.max(acceptShowTime.value, earliestTimestamp);
-
-    const allMintues = Math.floor((Date.now() - actualStartTime) / 60000);
-
-    for (let j = 0; j < allMintues; j += 1) {
-      const time = actualStartTime + j * 60000;
-      cateCreateTime.add(time);
-      const timeProp = cateAcceptTimeMap.get(time);
-      cateDelayMap.set(time, timeProp ?? undefined);
+    if (!timeline.length) {
+      return;
     }
 
+    const validDelays = timeline
+      .filter((slot) => slot.delay !== null)
+      .map((slot) => slot.delay);
     const {
-      median,
-      tolerancePercent,
-    } = peakShaving.value ? getThreshold(Array.from(cateDelayMap.values())) : {};
-
-    cateCreateTime.values().forEach((time) => {
-      const avgDelay = cateDelayMap.get(time) * 1;
-
-      if (peakShaving.value) {
-        const threshold = median * tolerancePercent;
-        if (Math.abs(avgDelay - median) > threshold) {
-          dateMap.set(time, null);
-          return;
-        }
-      }
-      if (Number.isNaN(avgDelay)) {
-        dateMap.set(time, undefined);
-      } else {
-        dateMap.set(time, (avgDelay).toFixed(2) * 1);
-      }
-    });
+      median = 0,
+      tolerancePercent = 0,
+    } = peakShaving.value ? getThreshold(validDelays) : {};
+    const threshold = median * tolerancePercent;
 
     const lineData = [];
-    const validatedData = [];
-    const overValidatedData = [];
+    let validatedCount = 0;
+    let overValidatedCount = 0;
     let delayTotal = 0;
-    dateMap.forEach((val, key) => {
-      const time = parseInt(key, 10);
-      lineData.push([time, val || null]);
-      if (val) {
-        dateSet.add(time);
-        validatedData.push([time, val]);
-        delayTotal += val;
+
+    timeline.forEach((slot) => {
+      if (slot.delay === null) {
+        lineData.push([slot.time, null]);
+        return;
       }
-      if (val !== undefined) {
-        overValidatedData.push([time, val]);
+
+      overValidatedCount += 1;
+      if (peakShaving.value && Math.abs(slot.delay - median) > threshold) {
+        lineData.push([slot.time, null]);
+        return;
       }
+
+      const roundedDelay = Number(slot.delay.toFixed(2));
+      const displayDelay = roundedDelay > 0 ? roundedDelay : Number(slot.delay.toFixed(4));
+      lineData.push([slot.time, displayDelay]);
+      dateSet.add(slot.time);
+      validatedCount += 1;
+      delayTotal += slot.delay;
     });
 
     const id = monitorId;
-    const avgDelay = delayTotal / validatedData.length || 0;
+    const avgDelay = validatedCount > 0 ? delayTotal / validatedCount : 0;
 
-    if (lineData && lineData.length) {
+    if (lineData.length) {
       if (!validate.hasOwn(showCates.value, id)) {
         showCates.value[id] = true;
       }
       const color = getLineColor(id);
-      const over = overValidatedData.length > 0 ? overValidatedData.length / lineData.length : 0;
-      const validRate = 1 - ((validatedData.length > 0 && overValidatedData.length > 0)
-        ? validatedData.length / overValidatedData.length : 0);
+      const over = overValidatedCount / lineData.length;
+      const validRate = overValidatedCount > 0
+        ? 1 - (validatedCount / overValidatedCount)
+        : 0;
       const cateItem = {
         id,
         name: monitorName,
         color,
-        avg: avgDelay.toFixed(2) * 1,
-        over: (over * 100).toFixed(2) * 1,
-        validRate: (validRate * 100).toFixed(2) * 1,
+        avg: Number(avgDelay.toFixed(2)),
+        over: Number((over * 100).toFixed(2)),
+        validRate: Number((validRate * 100).toFixed(2)),
       };
       const titles = [
         cateItem.name,
