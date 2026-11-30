@@ -36,6 +36,7 @@ import { computed, onMounted, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useStore } from 'vuex';
 import config from '@/config';
+import { getBackendBrandName } from '@/utils/backend-info';
 import { verifyStzViewPassword } from '@/utils/load-stz-config';
 import wsInit from '@/ws';
 
@@ -55,6 +56,7 @@ const errorMessage = ref('');
 const siteTitle = computed(() => (
   store.state.stzBootstrap?.brand
   || config.aobobo.title
+  || getBackendBrandName(config.init ? config.aobobo.nezhaVersion : null)
   || '查看密码'
 ));
 

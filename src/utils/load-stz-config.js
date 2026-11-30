@@ -2,26 +2,63 @@ import config from '@/config';
 import request from '@/utils/request';
 import stzTransformV0 from '@/utils/transform-stz-2-v0';
 
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isJsonResponse(res) {
+  const contentType = res?.headers?.['content-type'] || res?.headers?.['Content-Type'] || '';
+  if (typeof contentType === 'string' && contentType && !contentType.toLowerCase().includes('json')) {
+    return false;
+  }
+  return isPlainObject(res?.data);
+}
+
+export function isStzBootstrapData(data) {
+  if (!isPlainObject(data)) {
+    return false;
+  }
+  return (
+    typeof data.version === 'string'
+    || typeof data.brand === 'string'
+    || typeof data.requires_view_password === 'boolean'
+    || typeof data.view_password_verified === 'boolean'
+    || typeof data.show_availability === 'boolean'
+  );
+}
+
+/**
+ * 探测并加载 santaizi 公开 bootstrap 配置（GET /api/v2/public/bootstrap）
+ * 防范 SPA 回退返回 index.html 或错误响应造成的误判：必须是 JSON 且 data 为合法 bootstrap 对象
+ * @returns {Promise<object|null>}
+ */
+export async function probeStzBootstrap() {
+  return request({
+    url: config.aobobo.stzBootstrapPath,
+    method: 'GET',
+  }).then((res) => {
+    if (res?.status !== 200 || !isJsonResponse(res) || res.data.success === false) {
+      return null;
+    }
+    const data = isPlainObject(res.data.data) ? res.data.data : null;
+    if (!isStzBootstrapData(data)) {
+      return null;
+    }
+    return data;
+  }).catch(() => null);
+}
+
 /**
  * 加载 santaizi 公开 bootstrap 配置（GET /api/v2/public/bootstrap）
  * @param {boolean} check 为 true 时仅探测后端是否为 santaizi（用于版本自动探测）
  * @returns {Promise<object|boolean|null>}
  */
 export default async function loadBootstrap(check) {
-  return request({
-    url: config.aobobo.stzBootstrapPath,
-    method: 'GET',
-  }).then((res) => {
-    // 防范 SPA 回退返回 index.html 造成的误判：必须是 JSON 且 data 为对象
-    const data = res?.data?.data;
-    if (res?.status !== 200 || !data || typeof data !== 'object' || Array.isArray(data)) {
-      return check ? false : null;
-    }
-    if (check) {
-      return typeof data.version === 'string' || typeof data.brand === 'string';
-    }
-    return data;
-  }).catch(() => (check ? false : null));
+  const data = await probeStzBootstrap();
+  if (check) {
+    return Boolean(data);
+  }
+  return data;
 }
 
 /**

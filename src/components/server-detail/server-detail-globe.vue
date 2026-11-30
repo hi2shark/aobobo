@@ -3,28 +3,25 @@
     ref="boxRef"
     class="server-detail-globe"
     :class="{
-      'server-detail-globe--ready': ready && globeTextureCanvas,
+      'server-detail-globe--ready': ready && sizeReady,
       'server-detail-globe--has-location': hasLocation,
     }"
   >
-    <v-chart
-      v-if="ready && globeTextureCanvas && sizeReady"
-      :key="chartRenderKey"
-      ref="chartRef"
+    <canvas
+      v-show="ready && sizeReady"
+      ref="canvasRef"
       class="server-detail-globe__chart"
-      :option="option"
-      :init-options="chartInitOptions"
-      autoresize
+      aria-hidden="true"
     />
     <div
-      v-else
+      v-if="!ready || !sizeReady"
       class="server-detail-globe__placeholder"
       aria-hidden="true"
     >
       <i class="ri-earth-line" />
     </div>
     <div
-      v-if="locationName && ready && globeTextureCanvas"
+      v-if="locationName && ready"
       class="server-detail-globe__label"
     >
       {{ locationName }}
@@ -44,20 +41,33 @@ import {
   watch,
 } from 'vue';
 import { useStore } from 'vuex';
-import VChart from 'vue-echarts';
 import {
-  geoEquirectangular,
+  geoOrthographic,
   geoPath,
 } from 'd3-geo';
-import 'echarts-gl';
-import {
-  getGlobeRendererPixelRatio,
-  getPreferredGlobeTextureSize,
-} from '@/utils/globe-textures';
-import {
-  getGlobeGLCanvas,
-  isGlobeGLContextLost,
-} from '@/utils/globe-gl';
+
+// Module-level caches shared across every detail drawer/page visit.
+let cachedWorldGeoJson = null;
+let worldGeoJsonPromise = null;
+const sphereGeometry = { type: 'Sphere' };
+
+function loadWorldGeoJson() {
+  if (cachedWorldGeoJson) {
+    return Promise.resolve(cachedWorldGeoJson);
+  }
+  if (!worldGeoJsonPromise) {
+    worldGeoJsonPromise = import('@/data/world.geo.json')
+      .then((mod) => {
+        cachedWorldGeoJson = mod.default || mod;
+        return cachedWorldGeoJson;
+      })
+      .catch((error) => {
+        worldGeoJsonPromise = null;
+        throw error;
+      });
+  }
+  return worldGeoJsonPromise;
+}
 
 const props = defineProps({
   location: {
@@ -69,36 +79,17 @@ const props = defineProps({
 const store = useStore();
 
 const boxRef = ref(null);
-const chartRef = ref(null);
+const canvasRef = ref(null);
 const boxSize = ref({
   width: 0,
   height: 0,
 });
-const worldGeoJson = ref(null);
-const loaded = ref(false);
+const worldGeoJson = ref(cachedWorldGeoJson);
+const loaded = ref(Boolean(cachedWorldGeoJson));
 const isDeactivated = ref(false);
-const globeTextureCanvas = ref(null);
-const chartRenderKey = ref(0);
 
 let resizeObserver = null;
-let resizeFrame = 0;
-
-// --- WebGL context-loss recovery ---
-// The mini globe is a plain (non-interactive) echarts-gl globe, but its WebGL
-// context is just as prone to being dropped by mobile browsers after
-// backgrounding. Recovery is simple here: bumping chartRenderKey forces the
-// <v-chart :key> to recreate the chart (and thus a fresh GL context).
-const CONTEXT_LOSS_CHECK_INTERVAL_MOBILE = 3000;
-const CONTEXT_LOSS_CHECK_INTERVAL_DESKTOP = 8000;
-const RECOVER_MIN_INTERVAL = 1500;
-let glCanvas = null;
-let contextLostHandler = null;
-let contextRestoredHandler = null;
-let healthCheckTimer = null;
-let lastRecoverAt = 0;
-let recoverPending = false;
-let guardsActive = false;
-let visibilityHandler = null;
+let renderFrame = 0;
 
 function normalizeCountryCode(code) {
   if (typeof code !== 'string') {
@@ -118,11 +109,6 @@ const sizeReady = computed(() => !isDeactivated.value
 
 const resolvedTheme = computed(() => store.state.resolvedTheme || 'dark');
 
-const chartInitOptions = computed(() => ({
-  renderer: 'canvas',
-  devicePixelRatio: getGlobeRendererPixelRatio(),
-}));
-
 function readThemeToken(name, fallback) {
   if (typeof window === 'undefined') {
     return fallback;
@@ -133,33 +119,51 @@ function readThemeToken(name, fallback) {
 
 function readThemePalette() {
   const accentRgb = readThemeToken('--accent-primary-rgb', '78, 144, 255');
-  const marker = readThemeToken('--globe-marker-active', resolvedTheme.value === 'light' ? '#ffc853' : '#2ecfff');
-  const markerSoft = readThemeToken('--globe-marker-active-soft', `rgba(${accentRgb}, 0.26)`);
+  const marker = readThemeToken(
+    '--globe-marker-active',
+    resolvedTheme.value === 'light' ? '#ffc853' : '#2ecfff',
+  );
 
   if (resolvedTheme.value === 'light') {
     return {
-      ocean: '#cfe5fb',
-      land: '#f5f7fa',
-      landBorder: 'rgba(100, 150, 200, 0.65)',
-      highlight: 'rgba(59, 130, 246, 0.52)',
-      highlightBorder: 'rgba(255, 255, 255, 0.92)',
+      isLight: true,
+      oceanCenter: '#dcebfa',
+      oceanMid: '#cfe5fb',
+      oceanEdge: '#bfdcf7',
+      land: '#f6f9fd',
+      landBorder: 'rgba(100, 148, 198, 0.54)',
+      highlight: 'rgba(59, 130, 246, 0.46)',
+      highlightBorder: 'rgba(255, 255, 255, 0.94)',
+      innerRimZero: 'rgba(232, 244, 255, 0)',
+      innerRimMid: 'rgba(236, 246, 255, 0.24)',
+      innerRimEdge: 'rgba(244, 250, 255, 0.68)',
+      specularZero: 'rgba(255, 255, 255, 0)',
+      specularPeak: 'rgba(255, 255, 255, 0.24)',
+      sphereEdgeStroke: 'rgba(168, 204, 238, 0.45)',
       marker: '#facc15',
-      markerSoft: 'rgba(250, 204, 21, 0.35)',
-      markerHalo: 'transparent',
-      atmosphere: '#e8f4ff',
+      markerShadow: 'rgba(0, 0, 0, 0.22)',
     };
   }
 
   return {
-    ocean: '#07111d',
+    isLight: false,
+    oceanCenter: '#0d2038',
+    oceanMid: '#071323',
+    oceanEdge: '#040b15',
     land: `rgba(${accentRgb}, 0.26)`,
-    landBorder: `rgba(${accentRgb}, 0.20)`,
-    highlight: `rgba(${accentRgb}, 0.46)`,
-    highlightBorder: `rgba(${accentRgb}, 0.34)`,
+    landBorder: `rgba(${accentRgb}, 0.22)`,
+    highlight: `rgba(${accentRgb}, 0.48)`,
+    highlightBorder: `rgba(${accentRgb}, 0.42)`,
+    terminatorZero: 'rgba(2, 8, 18, 0)',
+    terminatorDark: 'rgba(2, 8, 18, 0.42)',
+    innerRimZero: `rgba(${accentRgb}, 0)`,
+    innerRimMid: `rgba(${accentRgb}, 0.14)`,
+    innerRimEdge: `rgba(${accentRgb}, 0.42)`,
+    specularZero: 'rgba(210, 238, 255, 0)',
+    specularPeak: 'rgba(210, 238, 255, 0.08)',
+    sphereEdgeStroke: `rgba(${accentRgb}, 0.26)`,
     marker,
-    markerSoft,
-    markerHalo: `rgba(${accentRgb}, 0.36)`,
-    atmosphere: marker,
+    markerShadow: 'rgba(0, 0, 0, 0.32)',
   };
 }
 
@@ -184,347 +188,239 @@ const targetCountryFeature = computed(() => {
   )) || null;
 });
 
-const targetCoord = computed(() => {
-  if (!ready.value) {
-    return null;
+function renderGlobeCanvas() {
+  const canvas = canvasRef.value;
+  if (!canvas || !ready.value || !sizeReady.value || !worldGeoJson.value) {
+    return;
   }
 
-  return [
-    locationLon.value,
-    locationLat.value,
-  ];
-});
+  const { width, height } = boxSize.value;
+  const dpr = typeof window !== 'undefined'
+    ? Math.min(Math.max(Number(window.devicePixelRatio) || 1, 1), 3)
+    : 1;
+  const pixelWidth = Math.max(1, Math.round(width * dpr));
+  const pixelHeight = Math.max(1, Math.round(height * dpr));
 
-const option = computed(() => {
-  if (!ready.value || !globeTextureCanvas.value || !targetCoord.value) {
-    return null;
+  if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+    canvas.width = pixelWidth;
+    canvas.height = pixelHeight;
+    canvas.style.width = `${width}px`;
+    canvas.style.height = `${height}px`;
+  }
+
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    return;
   }
 
   const palette = readThemePalette();
+  const cx = width / 2;
+  const cy = height / 2;
+  // Fill the widget generously (matching original distance: 150) without any
+  // outer halo ring so CSS drop-shadow hugs the sphere silhouette cleanly.
+  const radius = Math.max(12, Math.min(width, height) * 0.465);
 
-  return {
-    backgroundColor: 'transparent',
-    globe: {
-      baseTexture: globeTextureCanvas.value,
-      shading: resolvedTheme.value === 'light' ? 'color' : 'lambert',
-      environment: 'none',
-      silent: true,
-      light: resolvedTheme.value === 'light' ? null : {
-        ambient: {
-          intensity: 0.84,
-        },
-        main: {
-          intensity: 1.18,
-          shadow: true,
-          alpha: 25,
-          beta: 20,
-        },
-      },
-      viewControl: {
-        autoRotate: false,
-        autoRotateSpeed: 0,
-        rotateSensitivity: 0,
-        zoomSensitivity: 0,
-        panSensitivity: 0,
-        targetCoord: targetCoord.value,
-        distance: 150,
-        minDistance: 100,
-        maxDistance: 300,
-      },
-      postEffect: resolvedTheme.value === 'light' ? null : {
-        enable: true,
-        SSAO: {
-          enable: true,
-          radius: 3,
-          intensity: 0.58,
-          quality: 'medium',
-        },
-      },
-      atmosphere: {
-        show: true,
-        color: palette.atmosphere,
-        glowPower: resolvedTheme.value === 'light' ? 6 : 64,
-        innerGlowPower: resolvedTheme.value === 'light' ? 2.8 : 1.8,
-        offset: 0,
-      },
-    },
-    series: [],
-  };
-});
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, width, height);
 
-function scheduleChartRerender() {
-  if (
-    resizeFrame
-    || !ready.value
-    || !globeTextureCanvas.value
-    || !sizeReady.value
-    || typeof window === 'undefined'
-  ) {
-    return;
+  const projection = geoOrthographic()
+    .translate([cx, cy])
+    .scale(radius)
+    .rotate([-locationLon.value, -locationLat.value, 0])
+    .clipAngle(90)
+    .precision(0.25);
+  const path = geoPath(projection, ctx);
+
+  // 1. Clip cleanly inside the sphere.
+  ctx.save();
+  ctx.beginPath();
+  path(sphereGeometry);
+  ctx.clip();
+
+  // 2. Smooth 3D-lit ocean base (no muddy dark stops).
+  const oceanGradient = ctx.createRadialGradient(
+    cx - radius * 0.28,
+    cy - radius * 0.28,
+    radius * 0.08,
+    cx,
+    cy,
+    radius * 1.08,
+  );
+  oceanGradient.addColorStop(0, palette.oceanCenter);
+  oceanGradient.addColorStop(0.62, palette.oceanMid);
+  oceanGradient.addColorStop(1, palette.oceanEdge);
+  ctx.fillStyle = oceanGradient;
+  ctx.fillRect(cx - radius - 2, cy - radius - 2, radius * 2 + 4, radius * 2 + 4);
+
+  // 3. Vector-crisp continents.
+  ctx.save();
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+  ctx.fillStyle = palette.land;
+  ctx.strokeStyle = palette.landBorder;
+  ctx.lineWidth = 0.65;
+
+  ctx.beginPath();
+  const features = worldGeoJson.value.features || [];
+  for (let i = 0; i < features.length; i += 1) {
+    path(features[i]);
+  }
+  ctx.fill('evenodd');
+  ctx.stroke();
+  ctx.restore();
+
+  // 4. Highlighted target country.
+  if (targetCountryFeature.value) {
+    ctx.save();
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    path(targetCountryFeature.value);
+    ctx.fillStyle = palette.highlight;
+    ctx.fill('evenodd');
+    ctx.strokeStyle = palette.highlightBorder;
+    ctx.lineWidth = 1.0;
+    ctx.stroke();
+    ctx.restore();
   }
 
-  resizeFrame = window.requestAnimationFrame(() => {
-    resizeFrame = 0;
-    chartRenderKey.value += 1;
+  // 5. Dark mode lambert directional depth shading (same-hue transparent stop).
+  if (!palette.isLight) {
+    const terminatorGradient = ctx.createRadialGradient(
+      cx - radius * 0.34,
+      cy - radius * 0.34,
+      radius * 0.24,
+      cx + radius * 0.14,
+      cy + radius * 0.14,
+      radius * 1.15,
+    );
+    terminatorGradient.addColorStop(0, palette.terminatorZero);
+    terminatorGradient.addColorStop(0.58, palette.terminatorZero);
+    terminatorGradient.addColorStop(1, palette.terminatorDark);
+    ctx.fillStyle = terminatorGradient;
+    ctx.fillRect(cx - radius - 2, cy - radius - 2, radius * 2 + 4, radius * 2 + 4);
+  }
+
+  // 6. Pure inner atmospheric Fresnel rim (strictly same-hue transparent → rim
+  //    so Canvas 2D gradient interpolation never passes through muddy grey).
+  const rimGradient = ctx.createRadialGradient(
+    cx,
+    cy,
+    radius * 0.68,
+    cx,
+    cy,
+    radius,
+  );
+  rimGradient.addColorStop(0, palette.innerRimZero);
+  rimGradient.addColorStop(0.62, palette.innerRimMid);
+  rimGradient.addColorStop(1, palette.innerRimEdge);
+  ctx.fillStyle = rimGradient;
+  ctx.fillRect(cx - radius - 2, cy - radius - 2, radius * 2 + 4, radius * 2 + 4);
+
+  // 7. Soft upper-left glaze highlight for subtle spherical volume.
+  const specularGradient = ctx.createRadialGradient(
+    cx - radius * 0.34,
+    cy - radius * 0.34,
+    0,
+    cx - radius * 0.34,
+    cy - radius * 0.34,
+    radius * 0.56,
+  );
+  specularGradient.addColorStop(0, palette.specularPeak);
+  specularGradient.addColorStop(1, palette.specularZero);
+  ctx.fillStyle = specularGradient;
+  ctx.fillRect(cx - radius - 2, cy - radius - 2, radius * 2 + 4, radius * 2 + 4);
+
+  ctx.restore();
+
+  // 8. Delicate crisp sphere edge outline.
+  ctx.beginPath();
+  ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+  ctx.strokeStyle = palette.sphereEdgeStroke;
+  ctx.lineWidth = 0.75;
+  ctx.stroke();
+
+  // 9. Clean core location marker dot with center glint (no muddy outer halo).
+  const point = projection([locationLon.value, locationLat.value]);
+  if (point) {
+    const [px, py] = point;
+    const coreRadius = Math.max(4.2, radius * 0.088);
+    const glintRadius = Math.max(1.6, coreRadius * 0.38);
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(px, py, coreRadius, 0, Math.PI * 2);
+    ctx.fillStyle = palette.marker;
+    ctx.shadowColor = palette.markerShadow;
+    ctx.shadowBlur = 4;
+    ctx.shadowOffsetX = 0;
+    ctx.shadowOffsetY = 1;
+    ctx.fill();
+    ctx.restore();
+
+    ctx.beginPath();
+    ctx.arc(px, py, glintRadius, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.94)';
+    ctx.fill();
+  }
+}
+
+function scheduleRender() {
+  if (renderFrame || typeof window === 'undefined') {
+    return;
+  }
+  renderFrame = window.requestAnimationFrame(() => {
+    renderFrame = 0;
+    renderGlobeCanvas();
   });
 }
 
-function getEchartsInstance() {
-  return chartRef.value?.chart || chartRef.value || null;
-}
-
-// Re-create the chart so a fresh WebGL context is allocated. The :key on
-// <v-chart> makes this a one-liner; debounced to avoid stacking with the
-// context events / health check / visibility handler firing together.
-function recoverGLContext(reason) {
-  if (recoverPending) {
-    return;
-  }
-  if (!ready.value || !globeTextureCanvas.value || !sizeReady.value) {
-    return;
-  }
-  recoverPending = true;
-  const now = performance.now();
-  const wait = Math.max(0, RECOVER_MIN_INTERVAL - (now - lastRecoverAt));
-  window.setTimeout(() => {
-    recoverPending = false;
-    if (!guardsActive || !ready.value || !globeTextureCanvas.value || !sizeReady.value) {
-      return;
-    }
-    const chart = getEchartsInstance();
-    const lost = chart ? isGlobeGLContextLost(chart) : true;
-    // On context-lost we always rebuild; otherwise only rebuild if still lost.
-    if (!lost && reason !== 'context-lost') {
-      return;
-    }
-    lastRecoverAt = performance.now();
-    chartRenderKey.value += 1;
-  }, wait);
-}
-
-function attachContextLossListeners() {
-  detachContextLossListeners();
-  const chart = getEchartsInstance();
-  if (!chart) {
-    return;
-  }
-  const canvas = getGlobeGLCanvas(chart);
-  if (!canvas) {
-    return;
-  }
-  glCanvas = canvas;
-  contextLostHandler = (event) => {
-    event.preventDefault();
-    recoverGLContext('context-lost');
-  };
-  contextRestoredHandler = () => {
-    recoverGLContext('context-restored');
-  };
-  canvas.addEventListener('webglcontextlost', contextLostHandler);
-  canvas.addEventListener('webglcontextrestored', contextRestoredHandler);
-}
-
-function detachContextLossListeners() {
-  if (glCanvas && contextLostHandler) {
-    glCanvas.removeEventListener('webglcontextlost', contextLostHandler);
-  }
-  if (glCanvas && contextRestoredHandler) {
-    glCanvas.removeEventListener('webglcontextrestored', contextRestoredHandler);
-  }
-  glCanvas = null;
-  contextLostHandler = null;
-  contextRestoredHandler = null;
-}
-
-function stopHealthCheck() {
-  if (healthCheckTimer) {
-    window.clearInterval(healthCheckTimer);
-    healthCheckTimer = null;
+function cancelScheduledRender() {
+  if (renderFrame && typeof window !== 'undefined') {
+    window.cancelAnimationFrame(renderFrame);
+    renderFrame = 0;
   }
 }
 
-function runHealthCheck() {
-  if (!guardsActive || document.hidden) {
-    return;
-  }
-  const chart = getEchartsInstance();
-  if (!chart || isGlobeGLContextLost(chart)) {
-    recoverGLContext('health-check');
-  }
-}
-
-function scheduleHealthCheck() {
-  stopHealthCheck();
-  if (typeof window === 'undefined') {
-    return;
-  }
-  const mobile = typeof window.matchMedia === 'function'
-    && window.matchMedia('(max-width: 768px)').matches;
-  const interval = mobile
-    ? CONTEXT_LOSS_CHECK_INTERVAL_MOBILE
-    : CONTEXT_LOSS_CHECK_INTERVAL_DESKTOP;
-  healthCheckTimer = window.setInterval(runHealthCheck, interval);
-}
-
-function handleVisibilityChange() {
-  if (document.hidden) {
-    return;
-  }
-  const chart = getEchartsInstance();
-  if (chart && isGlobeGLContextLost(chart)) {
-    recoverGLContext('visibility');
-  }
-}
-
-function setBoxSize(width, height, options = {}) {
+function setBoxSize(width, height) {
   const nextSize = {
     width: Math.round(width),
     height: Math.round(height),
   };
-  const widthChanged = Math.abs(nextSize.width - boxSize.value.width) >= 1;
-  const heightChanged = Math.abs(nextSize.height - boxSize.value.height) >= 1;
-
-  if (!widthChanged && !heightChanged) {
+  if (
+    Math.abs(nextSize.width - boxSize.value.width) < 1
+    && Math.abs(nextSize.height - boxSize.value.height) < 1
+  ) {
     return;
   }
-
   boxSize.value = nextSize;
-
-  if (options.rerender) {
-    scheduleChartRerender();
-  }
+  scheduleRender();
 }
 
-function updateBoxSize(options = {}) {
+function updateBoxSize() {
   if (!boxRef.value) {
     return;
   }
   const rect = boxRef.value.getBoundingClientRect();
-  setBoxSize(rect.width, rect.height, options);
+  setBoxSize(rect.width, rect.height);
 }
 
-function drawFeatureOnCanvas(ctx, path, feature, color, options = {}) {
-  if (!feature) {
-    return;
-  }
-
-  const {
-    strokeColor = '',
-    lineWidth = 0,
-  } = options;
-
-  ctx.beginPath();
-  path(feature);
-  ctx.fillStyle = color;
-  ctx.fill('evenodd');
-
-  if (strokeColor && lineWidth > 0) {
-    ctx.strokeStyle = strokeColor;
-    ctx.lineWidth = lineWidth;
-    ctx.stroke();
-  }
-}
-
-function drawLocationMarkerOnCanvas(ctx, projection, palette, scale = 1) {
-  const point = projection([locationLon.value, locationLat.value]);
-  if (!point) {
-    return;
-  }
-
-  const [x, y] = point;
-
-  // 核心圆点，无外围光晕
-  ctx.beginPath();
-  ctx.arc(x, y, 14 * scale, 0, Math.PI * 2);
-  ctx.fillStyle = palette.marker;
-  ctx.shadowColor = 'rgba(0, 0, 0, 0.22)';
-  ctx.shadowBlur = 8 * scale;
-  ctx.shadowOffsetX = 0;
-  ctx.shadowOffsetY = 2 * scale;
-  ctx.fill();
-  ctx.shadowBlur = 0;
-  ctx.shadowOffsetY = 0;
-
-  // 中心高光点，增强对比
-  ctx.beginPath();
-  ctx.arc(x, y, 5 * scale, 0, Math.PI * 2);
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
-  ctx.fill();
-}
-
-function createGlobeTexture(geoJson, highlightFeature) {
-  const textureSize = getPreferredGlobeTextureSize({
-    maxWidth: 4096,
-  });
-  const textureWidth = textureSize.width;
-  const textureHeight = textureSize.height;
-  const textureScale = textureWidth / 2048;
-  const canvas = document.createElement('canvas');
-  const palette = readThemePalette();
-
-  canvas.width = textureWidth;
-  canvas.height = textureHeight;
-
-  const ctx = canvas.getContext('2d');
-  ctx.fillStyle = palette.ocean;
-  ctx.fillRect(0, 0, textureWidth, textureHeight);
-  ctx.lineJoin = 'round';
-  ctx.lineCap = 'round';
-
-  const projection = geoEquirectangular()
-    .scale(textureWidth / (2 * Math.PI))
-    .translate([textureWidth / 2, textureHeight / 2])
-    .precision(0.05);
-  const path = geoPath(projection, ctx);
-
-  geoJson?.features?.forEach((feature) => {
-    drawFeatureOnCanvas(ctx, path, feature, palette.land, {
-      strokeColor: palette.landBorder,
-      lineWidth: textureScale,
-    });
-  });
-
-  if (highlightFeature) {
-    drawFeatureOnCanvas(ctx, path, highlightFeature, palette.highlight, {
-      strokeColor: palette.highlightBorder,
-      lineWidth: 1.5 * textureScale,
-    });
-  }
-
-  drawLocationMarkerOnCanvas(ctx, projection, palette, textureScale);
-
-  return canvas;
-}
-
-function updateGlobeTexture() {
-  globeTextureCanvas.value = null;
-
-  if (!ready.value || !worldGeoJson.value) {
-    return;
-  }
-
-  globeTextureCanvas.value = createGlobeTexture(worldGeoJson.value, targetCountryFeature.value);
-  scheduleChartRerender();
-}
-
-watch(() => [
-  ready.value,
-  countryCode.value,
-  locationLon.value,
-  locationLat.value,
-  resolvedTheme.value,
-], updateGlobeTexture, {
-  immediate: true,
-});
-
-// Re-attach context-loss listeners whenever the chart is (re)created — the
-// offscreen GL canvas is replaced on each chartRenderKey bump.
-watch(chartRenderKey, () => {
-  nextTick(attachContextLossListeners);
-});
+watch(
+  () => [
+    ready.value,
+    sizeReady.value,
+    countryCode.value,
+    locationLon.value,
+    locationLat.value,
+    resolvedTheme.value,
+  ],
+  () => {
+    scheduleRender();
+  },
+  { immediate: true },
+);
 
 onMounted(async () => {
-  guardsActive = true;
   updateBoxSize();
   if (typeof ResizeObserver !== 'undefined' && boxRef.value) {
     resizeObserver = new ResizeObserver((entries) => {
@@ -532,59 +428,43 @@ onMounted(async () => {
       if (!cr) {
         return;
       }
-      setBoxSize(cr.width, cr.height, { rerender: true });
+      setBoxSize(cr.width, cr.height);
     });
     resizeObserver.observe(boxRef.value);
   }
 
-  visibilityHandler = handleVisibilityChange;
-  document.addEventListener('visibilitychange', visibilityHandler);
-  scheduleHealthCheck();
-
-  const geoJson = await import('@/data/world.geo.json');
-  worldGeoJson.value = geoJson.default;
-  loaded.value = true;
+  if (!cachedWorldGeoJson) {
+    try {
+      const geoJson = await loadWorldGeoJson();
+      worldGeoJson.value = geoJson;
+      loaded.value = true;
+      await nextTick();
+      scheduleRender();
+    } catch (error) {
+      console.error('Failed to load world geojson for detail globe:', error);
+    }
+  } else {
+    scheduleRender();
+  }
 });
 
 onUnmounted(() => {
-  guardsActive = false;
-  stopHealthCheck();
-  detachContextLossListeners();
-  if (visibilityHandler) {
-    document.removeEventListener('visibilitychange', visibilityHandler);
-    visibilityHandler = null;
-  }
+  cancelScheduledRender();
   if (resizeObserver) {
     resizeObserver.disconnect();
     resizeObserver = null;
-  }
-  if (resizeFrame && typeof window !== 'undefined') {
-    window.cancelAnimationFrame(resizeFrame);
-    resizeFrame = 0;
   }
 });
 
 onActivated(() => {
   isDeactivated.value = false;
-  guardsActive = true;
-  updateBoxSize({ rerender: true });
-  scheduleHealthCheck();
-  nextTick(() => {
-    const chart = getEchartsInstance();
-    if (chart && isGlobeGLContextLost(chart)) {
-      recoverGLContext('activated');
-    }
-  });
+  updateBoxSize();
+  scheduleRender();
 });
 
 onDeactivated(() => {
   isDeactivated.value = true;
-  guardsActive = false;
-  stopHealthCheck();
-  if (resizeFrame && typeof window !== 'undefined') {
-    window.cancelAnimationFrame(resizeFrame);
-    resizeFrame = 0;
-  }
+  cancelScheduledRender();
 });
 </script>
 
@@ -605,6 +485,7 @@ onDeactivated(() => {
   }
 
   &__chart {
+    display: block;
     filter: drop-shadow(0 10px 18px rgba(var(--accent-primary-rgb), 0.18));
   }
 

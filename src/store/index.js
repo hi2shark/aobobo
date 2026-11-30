@@ -1,6 +1,17 @@
 import { createStore } from 'vuex';
 import dayjs from 'dayjs';
-import config, { hasRuntimeShowAvailability } from '@/config';
+import config, {
+  consumePrefetchedStzBootstrap,
+  consumePrefetchedV1Setting,
+  hasCustomTitle,
+  hasRuntimeShowAvailability,
+} from '@/config';
+import {
+  BACKEND_TYPE,
+  extractNezhaV1Version,
+  formatVersionTag,
+  getBackendBrandName,
+} from '@/utils/backend-info';
 import {
   loadServerGroup as loadNezhaV1ServerGroup,
   loadSetting as loadNezhaV1Setting,
@@ -64,14 +75,44 @@ function applyStzSiteMeta(commit, bootstrap, route) {
     return;
   }
   commit('SET_STZ_BOOTSTRAP', bootstrap);
-  commit('SET_SETTING', { site_name: bootstrap.brand });
+  commit('SET_SETTING', {
+    site_name: bootstrap.brand,
+    version: bootstrap.version,
+  });
+  const versionTag = formatVersionTag(bootstrap.version);
+  if (versionTag) {
+    config.aobobo.backendVersion = versionTag;
+  }
   if (!hasRuntimeShowAvailability) {
     commit('SET_SHOW_AVAILABILITY', bootstrap.show_availability === true);
   }
-  if (!(window.$$aoboboConfig?.title ?? window.$$nazhuaConfig?.title) && bootstrap.brand) {
-    config.aobobo.title = bootstrap.brand;
+  if (!hasCustomTitle()) {
+    const nextTitle = (typeof bootstrap.brand === 'string' && bootstrap.brand.trim())
+      || getBackendBrandName(BACKEND_TYPE.SANTAIZI);
+    config.aobobo.title = nextTitle;
     if (route?.name === 'Home' || route?.name === 'ViewPassword' || !route) {
-      document.title = bootstrap.brand;
+      document.title = nextTitle;
+    }
+  }
+}
+
+function applyV1SiteMeta(commit, setting, route) {
+  if (!setting) {
+    return;
+  }
+  commit('SET_SETTING', setting);
+  const versionTag = extractNezhaV1Version(setting);
+  if (versionTag) {
+    config.aobobo.backendVersion = versionTag;
+  }
+  // 仅在未通过运行时配置指定标题时，才使用后端的 site_name
+  if (!hasCustomTitle()) {
+    const siteName = setting.config?.site_name || setting.site_name;
+    const nextTitle = (typeof siteName === 'string' && siteName.trim())
+      || getBackendBrandName(BACKEND_TYPE.NEZHA_V1);
+    config.aobobo.title = nextTitle;
+    if (route?.name === 'Home' || !route) {
+      document.title = nextTitle;
     }
   }
 }
@@ -226,9 +267,9 @@ const store = createStore({
     },
     async initServerInfo({ commit, dispatch }, params) {
       firstSetServers = true;
-      if (config.aobobo.nezhaVersion === 'santaizi') {
+      if (config.aobobo.nezhaVersion === BACKEND_TYPE.SANTAIZI) {
         const { route } = params || {};
-        const bootstrap = await loadStzBootstrap();
+        const bootstrap = consumePrefetchedStzBootstrap() || await loadStzBootstrap();
         if (!bootstrap) {
           return { needsPassword: false };
         }
@@ -254,23 +295,21 @@ const store = createStore({
         }
         return { needsPassword: false };
       }
-      if (config.aobobo.nezhaVersion === 'v1') {
+      if (config.aobobo.nezhaVersion === BACKEND_TYPE.NEZHA_V1) {
         const { route } = params || {};
         loadNezhaV1ServerGroup().then((res) => {
           if (res) commit('SET_SERVER_GROUP', res);
         });
-        loadNezhaV1Setting().then((res) => {
-          if (res) {
-            commit('SET_SETTING', res);
-            // 仅在未通过运行时配置指定标题时，才使用后端的 site_name
-            if (!(window.$$aoboboConfig?.title ?? window.$$nazhuaConfig?.title)) {
-              config.aobobo.title = res.config?.site_name || res.site_name;
-              if (route?.name === 'Home' || !route) {
-                document.title = config.aobobo.title;
-              }
+        const prefetchedSetting = consumePrefetchedV1Setting();
+        if (prefetchedSetting) {
+          applyV1SiteMeta(commit, prefetchedSetting, route);
+        } else {
+          loadNezhaV1Setting().then((res) => {
+            if (res) {
+              applyV1SiteMeta(commit, res, route);
             }
-          }
-        });
+          });
+        }
         loadNezhaV1Profile().then((res) => {
           if (res) commit('SET_PROFILE', res);
         });

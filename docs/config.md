@@ -10,8 +10,8 @@ AoBoBo 通过 `config.js` 注入运行时常量，部署时只需替换该文件
 
 | 配置项 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `title` | `string` | `'哪吒监控'` | 网站标题，会显示在浏览器标签页与页面头部。 |
-| `nezhaVersion` | `'v0' / 'v1' / 'santaizi' / null` | `null` | 强制指定后端兼容版本。`v0` 使用页面抓取 + WS，`v1` 使用 REST API + WS，`santaizi` 适配三太子公开 API（`/api/v2/public/*`）；不填则运行时自动探测。 |
+| `title` | `string` | 自动跟随后端 | 网站标题，会显示在浏览器标签页与页面头部；未配置时自动使用后端站点名（三太子回退「三太子监控」，哪吒回退「哪吒监控」）。 |
+| `nezhaVersion` | `'v0' / 'v1' / 'santaizi' / null` | `null` | 强制指定后端兼容版本（`santaizi` 亦支持别名 `stz`）。`v0` 使用页面抓取 + WS，`v1` 使用 REST API + WS，`santaizi` 适配三太子公开 API（`/api/v2/public/*`）；不填则运行时自动探测（bootstrap → v1 setting/profile → v0）。 |
 
 ## 监控与详情页
 

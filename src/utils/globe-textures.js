@@ -1,46 +1,41 @@
 import { getLandPolygonsData } from './globe-land-polygons.js';
 
 const BASE_TEXTURE_WIDTH = 4096;
+const MOBILE_TEXTURE_WIDTH = 2048;
 const MIN_TEXTURE_WIDTH = 2048;
-const BUMP_TEXTURE_WIDTH = 2048;
-const BUMP_TEXTURE_HEIGHT = 1024;
-const MAX_RENDERER_PIXEL_RATIO = 3;
+const MAX_RENDERER_PIXEL_RATIO = 2;
 
 let cachedMaxTextureSize = null;
-
-const BASE_LAND_COLORS = {
-  light: '#eef6ff',
-  dark: '#6b798f',
-};
+let cachedNoiseCanvas = null;
+const cachedOceanMaps = new Map();
 
 export const THEME_COLORS = {
   light: {
-    oceanBase: '#d0e6fa',
-    land: BASE_LAND_COLORS.light,
-    coastline: 'rgba(96, 140, 184, 0.36)',
-    coastlineWidth: 0.9,
-    coastlineHalo: 'rgba(255, 255, 255, 0.68)',
-    coastlineHaloWidth: 2.2,
-    mobileCoastline: 'rgba(72, 118, 166, 0.44)',
-    mobileCoastlineWidth: 0.72,
-    mobileCoastlineHalo: 'rgba(255, 255, 255, 0.48)',
-    mobileCoastlineHaloWidth: 1.5,
+    // 纯净奶白奶油风：柔和粉雾浅奶蓝海洋 + 无黄调丝滑奶白陆地
+    oceanPole: '#c4ddf3',
+    oceanMid: '#d1e5f7',
+    oceanEquator: '#dcecf9',
+    landPole: '#f0f5fb',
+    landEquator: '#f7fafe',
+    coastline: 'rgba(102, 144, 186, 0.32)',
+    coastlineWidth: 0.85,
+    mobileCoastline: 'rgba(92, 136, 180, 0.38)',
+    mobileCoastlineWidth: 0.68,
+    mobileCoastlineHalo: 'rgba(255, 255, 255, 0.45)',
+    mobileCoastlineHaloWidth: 1.35,
   },
   dark: {
-    oceanBase: '#061221',
-    oceanCenter: '#071829',
-    oceanMid: '#092035',
-    oceanEdge: '#0b2843',
-    oceanLimb: '#0d304f',
-    land: BASE_LAND_COLORS.dark,
-    coastline: 'rgba(136, 176, 205, 0.34)',
-    coastlineWidth: 0.9,
-    coastlineHalo: 'rgba(2, 9, 20, 0.66)',
-    coastlineHaloWidth: 2.4,
-    mobileCoastline: 'rgba(166, 206, 230, 0.30)',
+    oceanPole: '#050e1c',
+    oceanMid: '#07182b',
+    oceanEquator: '#0a223a',
+    landPole: '#5b6b82',
+    landEquator: '#6c7d96',
+    graticule: 'rgba(136, 192, 255, 0.022)',
+    equatorLine: 'rgba(136, 204, 255, 0.045)',
+    coastline: 'rgba(140, 182, 212, 0.34)',
+    coastlineWidth: 0.88,
+    mobileCoastline: 'rgba(162, 204, 232, 0.30)',
     mobileCoastlineWidth: 0.58,
-    mobileCoastlineHalo: 'rgba(0, 5, 14, 0.52)',
-    mobileCoastlineHaloWidth: 1.65,
   },
 };
 
@@ -91,7 +86,8 @@ export function getGlobeRendererPixelRatio() {
 
 export function getPreferredGlobeTextureSize(options = {}) {
   const {
-    maxWidth = BASE_TEXTURE_WIDTH,
+    isMobile = false,
+    maxWidth = isMobile ? MOBILE_TEXTURE_WIDTH : BASE_TEXTURE_WIDTH,
   } = options;
   const maxTextureSize = getPowerOfTwoAtMost(getMaxTextureSize());
   const minimumWidth = Math.min(MIN_TEXTURE_WIDTH, maxTextureSize);
@@ -105,103 +101,34 @@ export function getPreferredGlobeTextureSize(options = {}) {
 }
 
 function projectGeoToCanvas(lng, lat, width, height) {
-  const x = ((lng + 180) / 360) * width;
-  const y = ((90 - lat) / 180) * height;
-  return { x, y };
+  return {
+    x: ((lng + 180) / 360) * width,
+    y: ((90 - lat) / 180) * height,
+  };
 }
 
-function drawLandForBump(ctx, width, height) {
-  const polygons = getLandPolygonsData();
-  ctx.fillStyle = '#ffffff';
-  ctx.filter = 'blur(3px)';
-
-  polygons.forEach((polygon) => {
-    const rings = polygon.geometry.coordinates;
-    if (!rings || rings.length === 0) {
-      return;
-    }
-
-    ctx.beginPath();
-    rings.forEach((ring) => {
-      ring.forEach(([lng, lat], index) => {
-        const { x, y } = projectGeoToCanvas(lng, lat, width, height);
-        if (index === 0) {
-          ctx.moveTo(x, y);
-        } else {
-          ctx.lineTo(x, y);
-        }
-      });
-    });
-    ctx.closePath();
-    ctx.fill();
-  });
-
-  ctx.filter = 'none';
-}
-
-export function createGlobeBumpMap() {
-  const canvas = document.createElement('canvas');
-  canvas.width = BUMP_TEXTURE_WIDTH;
-  canvas.height = BUMP_TEXTURE_HEIGHT;
-  const ctx = canvas.getContext('2d');
-
-  ctx.fillStyle = '#000000';
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-  drawLandForBump(ctx, canvas.width, canvas.height);
-
-  return canvas;
-}
-
-function drawLightOcean(ctx) {
+function drawSeamlessOcean(ctx, theme) {
+  const colors = THEME_COLORS[theme] || THEME_COLORS.dark;
   const { width, height } = ctx.canvas;
 
-  // Use a centered, subtle radial gradient so the sphere looks uniformly
-  // round without visible seams or directional shadows when mapped onto the
-  // globe with `shading: 'color'`.
-  ctx.fillStyle = '#c4ddf0';
-  ctx.fillRect(0, 0, width, height);
+  // Longitude-invariant latitude gradient: completely seamless across ±180°
+  // and evenly shaded from every viewing angle on the sphere.
+  const oceanGradient = ctx.createLinearGradient(0, 0, 0, height);
+  oceanGradient.addColorStop(0, colors.oceanPole);
+  oceanGradient.addColorStop(0.24, colors.oceanMid);
+  oceanGradient.addColorStop(0.5, colors.oceanEquator);
+  oceanGradient.addColorStop(0.76, colors.oceanMid);
+  oceanGradient.addColorStop(1, colors.oceanPole);
 
-  const bodyGradient = ctx.createRadialGradient(
-    width * 0.5,
-    height * 0.5,
-    height * 0.05,
-    width * 0.5,
-    height * 0.5,
-    height * 0.85,
-  );
-  bodyGradient.addColorStop(0, '#dff0ff');
-  bodyGradient.addColorStop(0.55, '#c6e2f5');
-  bodyGradient.addColorStop(1, '#a8ccea');
-  ctx.fillStyle = bodyGradient;
+  ctx.fillStyle = oceanGradient;
   ctx.fillRect(0, 0, width, height);
 }
 
-function drawDarkOcean(ctx) {
-  const colors = THEME_COLORS.dark;
-  const { width, height } = ctx.canvas;
+function getNoiseCanvas() {
+  if (cachedNoiseCanvas) {
+    return cachedNoiseCanvas;
+  }
 
-  // Centered radial gradient for a uniform, flat sphere look without
-  // directional light/shadow seams.
-  ctx.fillStyle = colors.oceanBase;
-  ctx.fillRect(0, 0, width, height);
-
-  const bodyGradient = ctx.createRadialGradient(
-    width * 0.5,
-    height * 0.5,
-    height * 0.05,
-    width * 0.5,
-    height * 0.5,
-    height * 0.85,
-  );
-  bodyGradient.addColorStop(0, colors.oceanCenter);
-  bodyGradient.addColorStop(0.45, colors.oceanMid);
-  bodyGradient.addColorStop(0.8, colors.oceanEdge);
-  bodyGradient.addColorStop(1, colors.oceanLimb);
-  ctx.fillStyle = bodyGradient;
-  ctx.fillRect(0, 0, width, height);
-}
-
-function addTextureNoise(ctx, opacity) {
   const patternSize = 256;
   const noiseCanvas = document.createElement('canvas');
   noiseCanvas.width = patternSize;
@@ -210,8 +137,12 @@ function addTextureNoise(ctx, opacity) {
   const imageData = noiseCtx.createImageData(patternSize, patternSize);
   const { data } = imageData;
 
+  // Deterministic LCG keeps micro-grain consistent across themes/rebuilds.
+  let seed = 1337;
   for (let i = 0; i < data.length; i += 4) {
-    const value = Math.round(128 + (Math.random() - 0.5) * 64);
+    seed = (seed * 16807) % 2147483647;
+    const rand = seed / 2147483647;
+    const value = Math.round(128 + (rand - 0.5) * 58);
     data[i] = value;
     data[i + 1] = value;
     data[i + 2] = value;
@@ -219,8 +150,12 @@ function addTextureNoise(ctx, opacity) {
   }
 
   noiseCtx.putImageData(imageData, 0, 0);
+  cachedNoiseCanvas = noiseCanvas;
+  return noiseCanvas;
+}
 
-  const noisePattern = ctx.createPattern(noiseCanvas, 'repeat');
+function addTextureNoise(ctx, opacity) {
+  const noisePattern = ctx.createPattern(getNoiseCanvas(), 'repeat');
   if (!noisePattern) {
     return;
   }
@@ -233,17 +168,13 @@ function addTextureNoise(ctx, opacity) {
   ctx.restore();
 }
 
-function addLightNoise(ctx) {
-  addTextureNoise(ctx, 0.018);
-}
-
-function addDarkNoise(ctx) {
-  addTextureNoise(ctx, 0.014);
-}
-
 function drawDarkGraticules(ctx, width, height) {
-  ctx.strokeStyle = 'rgba(140, 190, 255, 0.018)';
-  ctx.lineWidth = 1;
+  const colors = THEME_COLORS.dark;
+  const scale = width / 2048;
+
+  ctx.save();
+  ctx.strokeStyle = colors.graticule;
+  ctx.lineWidth = Math.max(0.8, 0.85 * scale);
 
   for (let lng = -150; lng <= 150; lng += 30) {
     const { x } = projectGeoToCanvas(lng, 0, width, height);
@@ -256,129 +187,79 @@ function drawDarkGraticules(ctx, width, height) {
   for (let lat = -60; lat <= 60; lat += 30) {
     const { y } = projectGeoToCanvas(0, lat, width, height);
     ctx.beginPath();
+    ctx.strokeStyle = lat === 0 ? colors.equatorLine : colors.graticule;
     ctx.moveTo(0, y);
     ctx.lineTo(width, y);
     ctx.stroke();
   }
+
+  ctx.restore();
 }
 
-function traceLandPath(ctx, width, height, polygon) {
-  const rings = polygon.geometry.coordinates;
+function traceAllLandPaths(ctx, width, height, polygons) {
   ctx.beginPath();
-  rings.forEach((ring) => {
-    ring.forEach(([lng, lat], index) => {
-      const { x, y } = projectGeoToCanvas(lng, lat, width, height);
-      if (index === 0) {
-        ctx.moveTo(x, y);
-      } else {
-        ctx.lineTo(x, y);
-      }
+  polygons.forEach((polygon) => {
+    const rings = polygon.geometry.coordinates;
+    rings.forEach((ring) => {
+      ring.forEach(([lng, lat], index) => {
+        const { x, y } = projectGeoToCanvas(lng, lat, width, height);
+        if (index === 0) {
+          ctx.moveTo(x, y);
+        } else {
+          ctx.lineTo(x, y);
+        }
+      });
+      ctx.closePath();
     });
-    ctx.closePath();
   });
 }
 
-function drawLandColor(ctx, width, height, color) {
+function drawLandMasses(ctx, width, height, theme) {
+  const colors = THEME_COLORS[theme] || THEME_COLORS.dark;
   const polygons = getLandPolygonsData();
 
-  ctx.fillStyle = color;
-  polygons.forEach((polygon) => {
-    traceLandPath(ctx, width, height, polygon);
-    ctx.fill('evenodd');
-  });
+  const landGradient = ctx.createLinearGradient(0, 0, 0, height);
+  landGradient.addColorStop(0, colors.landPole);
+  landGradient.addColorStop(0.5, colors.landEquator);
+  landGradient.addColorStop(1, colors.landPole);
+
+  ctx.save();
+  ctx.fillStyle = landGradient;
+  traceAllLandPaths(ctx, width, height, polygons);
+  ctx.fill('evenodd');
+  ctx.restore();
 }
 
-/** 生成海洋 + 陆地的球面纹理；陆地直接绘制在纹理上以获得平滑光照 */
+/**
+ * 生成海洋 + 陆地的球面纹理（HTMLCanvasElement），可直接作为
+ * echarts-gl `baseTexture` 同步上传 GPU，避免 `.toDataURL()` 编码与异步解码开销。
+ */
 export function createGlobeOceanMap(theme = 'dark', textureSize = getPreferredGlobeTextureSize()) {
   const canvas = document.createElement('canvas');
   canvas.width = textureSize.width;
   canvas.height = textureSize.height;
   const ctx = canvas.getContext('2d');
 
-  if (theme === 'light') {
-    drawLightOcean(ctx);
-    addLightNoise(ctx);
-  } else {
-    drawDarkOcean(ctx);
-    addDarkNoise(ctx);
+  drawSeamlessOcean(ctx, theme);
+  addTextureNoise(ctx, theme === 'light' ? 0.014 : 0.014);
+  if (theme !== 'light') {
     drawDarkGraticules(ctx, canvas.width, canvas.height);
   }
-
-  drawLandColor(ctx, canvas.width, canvas.height, THEME_COLORS[theme].land);
-
-  // Coastlines are rendered separately as a screen-space constant-width
-  // lines3D overlay so they stay crisp at any zoom level.
+  drawLandMasses(ctx, canvas.width, canvas.height, theme);
 
   return canvas;
 }
 
-const SCENE_BG_SIZE = 1024;
-
-export function createSceneBackgroundTexture(theme = 'dark') {
-  if (theme !== 'dark') {
-    return null;
+/**
+ * 模块级纹理缓存：避免组件 remount 或 WebGL 上下文恢复时重复绘制 4096×2048 画布。
+ */
+export function getCachedGlobeOceanMap(theme = 'dark', options = {}) {
+  const textureSize = getPreferredGlobeTextureSize(options);
+  const cacheKey = `${theme}-${textureSize.width}`;
+  if (!cachedOceanMaps.has(cacheKey)) {
+    cachedOceanMaps.set(cacheKey, createGlobeOceanMap(theme, textureSize));
   }
-
-  const canvas = document.createElement('canvas');
-  canvas.width = SCENE_BG_SIZE;
-  canvas.height = SCENE_BG_SIZE;
-  const ctx = canvas.getContext('2d');
-
-  const base = ctx.createLinearGradient(0, 0, 0, canvas.height);
-  base.addColorStop(0, '#07162b');
-  base.addColorStop(0.48, '#031020');
-  base.addColorStop(1, '#010814');
-  ctx.fillStyle = base;
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-  const topGlow = ctx.createRadialGradient(
-    canvas.width * 0.5,
-    canvas.height * 0.30,
-    0,
-    canvas.width * 0.5,
-    canvas.height * 0.30,
-    canvas.height * 0.92,
-  );
-  topGlow.addColorStop(0, 'rgba(56, 128, 220, 0.16)');
-  topGlow.addColorStop(0.46, 'rgba(56, 128, 220, 0.06)');
-  topGlow.addColorStop(1, 'rgba(56, 128, 220, 0)');
-  ctx.fillStyle = topGlow;
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-  const bottomGlow = ctx.createRadialGradient(
-    canvas.width * 0.5,
-    canvas.height * 0.74,
-    0,
-    canvas.width * 0.5,
-    canvas.height * 0.74,
-    canvas.height * 0.78,
-  );
-  bottomGlow.addColorStop(0, 'rgba(25, 74, 150, 0.12)');
-  bottomGlow.addColorStop(1, 'rgba(25, 74, 150, 0)');
-  ctx.fillStyle = bottomGlow;
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-  const centerGlow = ctx.createRadialGradient(
-    canvas.width * 0.5,
-    canvas.height * 0.50,
-    0,
-    canvas.width * 0.5,
-    canvas.height * 0.50,
-    canvas.height * 0.80,
-  );
-  centerGlow.addColorStop(0, 'rgba(28, 132, 140, 0.035)');
-  centerGlow.addColorStop(0.58, 'rgba(56, 128, 220, 0.014)');
-  centerGlow.addColorStop(1, 'rgba(56, 128, 220, 0)');
-  ctx.fillStyle = centerGlow;
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-  return canvas;
+  return cachedOceanMaps.get(cacheKey);
 }
 
-export function createGlobeMaps(theme = 'dark') {
-  return {
-    colorMap: createGlobeOceanMap(theme),
-  };
-}
-
-export default createGlobeMaps;
+export default getCachedGlobeOceanMap;

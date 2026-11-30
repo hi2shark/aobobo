@@ -705,6 +705,35 @@ export function buildConnectionParticleCountSignature(locations, isMobile = fals
 }
 
 /**
+ * Signature based on mapped traffic-ray counts (not raw bandwidth/conn jitter),
+ * so small WebSocket speed fluctuations do not rebuild lines3D geometries or
+ * reset trail phases every second.
+ * @param {Array<object>} locations
+ * @param {boolean} [isMobile]
+ * @returns {string}
+ */
+export function buildTrafficRayCountSignature(locations, isMobile = false) {
+  if (!Array.isArray(locations) || locations.length === 0) {
+    return 'empty';
+  }
+  const planned = planLocationEffects(locations, isMobile);
+  const rayCap = isMobile ? GLOBAL_RAY_CAP_MOBILE : GLOBAL_RAY_CAP_DESKTOP;
+  let remaining = rayCap;
+  const parts = [];
+  planned.forEach((item) => {
+    if (remaining <= 0 || item.rayTotal <= 0) {
+      return;
+    }
+    const scaled = scaleCounts(item, remaining, ['netInCount', 'netOutCount']);
+    remaining -= scaled.netInCount + scaled.netOutCount;
+    if (scaled.netInCount > 0 || scaled.netOutCount > 0) {
+      parts.push(`${item.activity.key}:${scaled.netInCount}:${scaled.netOutCount}`);
+    }
+  });
+  return parts.length > 0 ? parts.join('|') : 'empty';
+}
+
+/**
  * @param {string | undefined | null} id
  * @returns {boolean}
  */

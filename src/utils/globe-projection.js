@@ -1,28 +1,25 @@
-function multiplyMat4ByVec4(matrix, vector) {
-  const x = vector[0];
-  const y = vector[1];
-  const z = vector[2];
-  const w = vector[3] ?? 1;
+function multiplyMat4(a, b, out) {
+  for (let col = 0; col < 4; col += 1) {
+    const c = col * 4;
+    const b0 = b[c];
+    const b1 = b[c + 1];
+    const b2 = b[c + 2];
+    const b3 = b[c + 3];
 
-  return [
-    matrix[0] * x + matrix[4] * y + matrix[8] * z + matrix[12] * w,
-    matrix[1] * x + matrix[5] * y + matrix[9] * z + matrix[13] * w,
-    matrix[2] * x + matrix[6] * y + matrix[10] * z + matrix[14] * w,
-    matrix[3] * x + matrix[7] * y + matrix[11] * z + matrix[15] * w,
-  ];
-}
-
-function normalizeClip(clip) {
-  const w = clip[3];
-  if (w === 0) {
-    return null;
+    out[c] = a[0] * b0 + a[4] * b1 + a[8] * b2 + a[12] * b3;
+    out[c + 1] = a[1] * b0 + a[5] * b1 + a[9] * b2 + a[13] * b3;
+    out[c + 2] = a[2] * b0 + a[6] * b1 + a[10] * b2 + a[14] * b3;
+    out[c + 3] = a[3] * b0 + a[7] * b1 + a[11] * b2 + a[15] * b3;
   }
-  return clip.map((v) => v / w);
+  return out;
 }
+
+const coordInputScratch = [0, 0, 0];
 
 /**
- * Snapshot globe camera/matrices once per frame. Call this once, then project
- * many points with projectLatLngWithFrame — avoid camera.update() per particle.
+ * Snapshot globe camera/matrices once per frame. Pre-multiplies view and
+ * projection matrices once so projecting hundreds of markers/particles stays
+ * allocation-free in the hot loop.
  * @param {object} chart
  * @param {{ width: number, height: number }} containerRect
  * @returns {object | null}
@@ -42,16 +39,26 @@ export function createGlobeProjectionFrame(chart, containerRect) {
   camera.update();
 
   const cameraWorld = camera.worldTransform.array;
-  const cameraPosition = [cameraWorld[12], cameraWorld[13], cameraWorld[14]];
-  const cameraDistance = Math.sqrt(
-    cameraPosition[0] ** 2 + cameraPosition[1] ** 2 + cameraPosition[2] ** 2,
+  const camX = cameraWorld[12];
+  const camY = cameraWorld[13];
+  const camZ = cameraWorld[14];
+  const cameraDistance = Math.hypot(camX, camY, camZ);
+  if (cameraDistance <= 0) {
+    return null;
+  }
+
+  const viewProjectionMatrix = multiplyMat4(
+    camera.projectionMatrix.array,
+    camera.viewMatrix.array,
+    new Float64Array(16),
   );
 
   return {
     coordSys,
-    viewMatrix: camera.viewMatrix.array,
-    projectionMatrix: camera.projectionMatrix.array,
-    cameraPosition,
+    viewProjectionMatrix,
+    camX,
+    camY,
+    camZ,
     cameraDistance,
     width: containerRect.width,
     height: containerRect.height,
@@ -59,47 +66,77 @@ export function createGlobeProjectionFrame(chart, containerRect) {
 }
 
 /**
+ * Project a geographic point into screen coordinates using a frame snapshot.
+ * Optionally reuses `out` to avoid object allocations and supports early
+ * backface culling (`cullBackface`) for particle rendering.
  * @param {object} frame
  * @param {number} lng
  * @param {number} lat
  * @param {number} [altitude]
+ * @param {{ x: number, y: number, visible: boolean } | null} [out]
+ * @param {{ cullBackface?: boolean }} [options]
  * @returns {{ x: number, y: number, visible: boolean } | null}
  */
-export function projectLatLngWithFrame(frame, lng, lat, altitude = 0) {
+export function projectLatLngWithFrame(
+  frame,
+  lng,
+  lat,
+  altitude = 0,
+  out = null,
+  options = null,
+) {
   if (!frame) {
     return null;
   }
 
-  const world = frame.coordSys.dataToPoint([lng, lat, altitude]);
-  const surfaceRadius = Math.sqrt(world[0] ** 2 + world[1] ** 2 + world[2] ** 2);
-  const facing = (world[0] * frame.cameraPosition[0]
-    + world[1] * frame.cameraPosition[1]
-    + world[2] * frame.cameraPosition[2])
+  coordInputScratch[0] = lng;
+  coordInputScratch[1] = lat;
+  coordInputScratch[2] = altitude;
+  const world = frame.coordSys.dataToPoint(coordInputScratch);
+  const wx = world[0];
+  const wy = world[1];
+  const wz = world[2];
+
+  const surfaceRadius = Math.hypot(wx, wy, wz);
+  if (surfaceRadius <= 0) {
+    return null;
+  }
+
+  const facing = (wx * frame.camX + wy * frame.camY + wz * frame.camZ)
     / (surfaceRadius * frame.cameraDistance);
+  const horizonThreshold = surfaceRadius / frame.cameraDistance;
+  const visible = facing > Math.min(1, horizonThreshold + 0.005);
 
-  const horizonThreshold = frame.cameraDistance > 0 ? surfaceRadius / frame.cameraDistance : 0;
-  const VISIBLE_FACING_THRESHOLD = Math.min(1, horizonThreshold + 0.005);
-
-  const view = multiplyMat4ByVec4(frame.viewMatrix, world);
-  const clip = multiplyMat4ByVec4(frame.projectionMatrix, view);
-
-  if (clip[3] <= 0) {
+  if (options?.cullBackface && !visible) {
     return null;
   }
 
-  const ndc = normalizeClip(clip);
-  if (!ndc || ndc[2] < -1 || ndc[2] > 1) {
+  const m = frame.viewProjectionMatrix;
+  const clipW = m[3] * wx + m[7] * wy + m[11] * wz + m[15];
+  if (clipW <= 0) {
     return null;
   }
 
-  const x = (ndc[0] * 0.5 + 0.5) * frame.width;
-  const y = (1 - (ndc[1] * 0.5 + 0.5)) * frame.height;
+  const invW = 1 / clipW;
+  const ndcZ = (m[2] * wx + m[6] * wy + m[10] * wz + m[14]) * invW;
+  if (ndcZ < -1 || ndcZ > 1) {
+    return null;
+  }
 
-  return {
-    x,
-    y,
-    visible: facing > VISIBLE_FACING_THRESHOLD,
-  };
+  const ndcX = (m[0] * wx + m[4] * wy + m[8] * wz + m[12]) * invW;
+  const ndcY = (m[1] * wx + m[5] * wy + m[9] * wz + m[13]) * invW;
+
+  const x = (ndcX * 0.5 + 0.5) * frame.width;
+  const y = (1 - (ndcY * 0.5 + 0.5)) * frame.height;
+
+  if (out) {
+    out.x = x;
+    out.y = y;
+    out.visible = visible;
+    return out;
+  }
+
+  return { x, y, visible };
 }
 
 export function projectLatLngToScreen(chart, containerRect, lng, lat, altitude = 0) {

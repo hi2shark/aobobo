@@ -42,12 +42,14 @@ import {
   computed,
   watch,
   provide,
+  onActivated,
   onMounted,
   onUnmounted,
 } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useStore } from 'vuex';
 import config from '@/config';
+import { getBackendBrandName } from '@/utils/backend-info';
 import ThemeModeSwitch from '@/components/theme-mode-switch.vue';
 import V1DashboardBtn from '@/components/v1-dashboard-btn.vue';
 import AppFooter from '@/components/app-footer.vue';
@@ -100,10 +102,20 @@ function refreshAvailabilityOnce() {
   store.dispatch('refreshAvailability');
 }
 
-watch(info, (val) => {
-  if (val?.Name) {
-    document.title = `${val.Name} · 哪吒监控`;
+const siteTitle = computed(() => (
+  config.aobobo.title
+  || getBackendBrandName(config.init ? config.aobobo.nezhaVersion : null)
+  || 'AoBoBo'
+));
+
+function updateDetailTitle() {
+  if (route.name === 'ServerDetail' && info.value?.Name) {
+    document.title = `${info.value.Name} · ${siteTitle.value}`;
   }
+}
+
+watch([info, siteTitle], () => {
+  updateDetailTitle();
 }, { immediate: true });
 
 watch([dataInit, info], () => {
@@ -135,10 +147,15 @@ watch(
 );
 
 onMounted(() => {
+  updateDetailTitle();
   if (store.state.init) {
     refreshAvailabilityOnce();
     startAvailabilityTimer();
   }
+});
+
+onActivated(() => {
+  updateDetailTitle();
 });
 
 onUnmounted(() => {

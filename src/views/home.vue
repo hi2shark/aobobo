@@ -2,7 +2,7 @@
   <div class="home-view" :class="{ 'sidebar-collapsed': !sidebarOpen }">
     <div v-if="!store.state.init" class="init-loading-overlay">
       <icon-loading class="spin init-loading-icon" />
-      <span class="init-loading-text">正在连接哪吒探针...</span>
+      <span class="init-loading-text">{{ initLoadingText }}</span>
     </div>
     <div class="status-bar">
       <div class="status-group">
@@ -51,7 +51,6 @@
       </div>
       <globe-earth
         v-else
-        :key="globeKey"
         ref="globeRef"
         :locations="serverLocations"
         :theme="resolvedTheme"
@@ -356,6 +355,7 @@ import {
   parseBillingCostAmount,
 } from '@/utils/exchange-rate';
 import config from '@/config';
+import { getBackendLoadingText } from '@/utils/backend-info';
 import {
   serverSortOptions,
   serverSortHandler,
@@ -410,7 +410,6 @@ const detailDrawerOpen = ref(false);
 const detailServerId = ref(null);
 const detailDrawerRef = ref(null);
 const globeRef = ref(null);
-const globeKey = ref(0);
 const savedGlobeRotation = loadGlobeRotation();
 const globeAutoRotate = ref(savedGlobeRotation.autoRotate);
 const globeRotateSpeed = ref(savedGlobeRotation.rotateSpeed);
@@ -464,11 +463,24 @@ function closeDetailDrawer() {
   }
 }
 
+const initLoadingText = computed(() => getBackendLoadingText(
+  config.init ? config.aobobo.nezhaVersion : null,
+));
+
 function restoreHomeTitle() {
   if (config.aobobo.title) {
     document.title = config.aobobo.title;
   }
 }
+
+watch(
+  () => config.aobobo.title,
+  (title) => {
+    if (title && route.name === 'Home') {
+      document.title = title;
+    }
+  },
+);
 
 function handleServerSelect(server) {
   if (isWideScreen.value) {
@@ -1425,7 +1437,6 @@ onMounted(() => {
 
 onActivated(() => {
   restoreHomeTitle();
-  globeKey.value += 1;
   nextTick(() => {
     setupCurrentTimeWidthSync();
     if (store.state.globeFocus) {
@@ -1435,6 +1446,7 @@ onActivated(() => {
 });
 
 onDeactivated(() => {
+  clearServerHoverTimer();
   stopCurrentTimeWidthObserver();
 });
 

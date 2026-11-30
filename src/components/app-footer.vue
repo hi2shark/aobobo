@@ -1,16 +1,24 @@
 <template>
   <footer class="app-footer">
     <p class="app-footer__text">
-      <span class="app-footer__prefix">{{ poweredText }}</span>
-      <a
-        :href="resolvedPoweredUrl"
-        class="app-footer__link"
-        target="_blank"
-        rel="noopener noreferrer"
-      >
-        {{ resolvedPoweredName }}
-      </a>
-      <span class="app-footer__sep" aria-hidden="true">·</span>
+      <template v-if="resolvedPoweredName">
+        <span class="app-footer__prefix">{{ poweredText }}</span>
+        <a
+          v-if="resolvedPoweredUrl"
+          :href="resolvedPoweredUrl"
+          class="app-footer__link"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          {{ resolvedPoweredName }}
+        </a>
+        <span v-else class="app-footer__link">{{ resolvedPoweredName }}</span>
+        <span
+          v-if="resolvedBackendVersion"
+          class="app-footer__version"
+        >{{ resolvedBackendVersion }}</span>
+        <span class="app-footer__sep" aria-hidden="true">·</span>
+      </template>
       <span class="app-footer__prefix">{{ themeText }}</span>
       <a
         :href="resolvedAoboboUrl"
@@ -27,11 +35,19 @@
 
 <script setup>
 import { computed } from 'vue';
+import { useStore } from 'vuex';
 import { version as pkgVersion } from '../../package.json';
 import config from '@/config';
+import {
+  BACKEND_TYPE,
+  extractNezhaV1Version,
+  formatVersionTag,
+  getBackendBrandName,
+  getBackendUrl,
+  normalizeBackendType,
+  resolveBackendVersionLabel,
+} from '@/utils/backend-info';
 
-const NEZHA_SITE_URL = 'https://nezha.wiki';
-const SANTAIZI_REPO_URL = 'https://github.com/hi2shark/santaizi-dashboard';
 const AOBOBO_REPO_URL = 'https://github.com/hi2shark/aobobo';
 
 const props = defineProps({
@@ -42,6 +58,14 @@ const props = defineProps({
   poweredName: {
     type: String,
     default: null,
+  },
+  backendVersion: {
+    type: String,
+    default: null,
+  },
+  showBackendVersion: {
+    type: Boolean,
+    default: true,
   },
   aoboboUrl: {
     type: String,
@@ -65,15 +89,54 @@ const props = defineProps({
   },
 });
 
-const isSantaizi = computed(() => config.aobobo.nezhaVersion === 'santaizi');
+const store = useStore();
 
-const resolvedPoweredName = computed(() => props.poweredName
+const backendType = computed(() => (
+  config.init ? normalizeBackendType(config.aobobo.nezhaVersion) : null
+));
+
+const hasCustomPoweredName = computed(() => Boolean(
+  props.poweredName || config.aobobo.poweredByName,
+));
+
+const resolvedPoweredName = computed(() => (
+  props.poweredName
   || config.aobobo.poweredByName
-  || (isSantaizi.value ? '三太子监控' : '哪吒监控'));
+  || getBackendBrandName(backendType.value)
+));
 
-const resolvedPoweredUrl = computed(() => props.nezhaUrl
+const resolvedPoweredUrl = computed(() => (
+  props.nezhaUrl
   || config.aobobo.poweredByUrl
-  || (isSantaizi.value ? SANTAIZI_REPO_URL : NEZHA_SITE_URL));
+  || getBackendUrl(backendType.value)
+));
+
+const rawDetectedBackendVersion = computed(() => {
+  if (backendType.value === BACKEND_TYPE.SANTAIZI) {
+    return store.state.stzBootstrap?.version || config.aobobo.backendVersion || '';
+  }
+  if (backendType.value === BACKEND_TYPE.NEZHA_V1) {
+    return extractNezhaV1Version(store.state.setting) || config.aobobo.backendVersion || '';
+  }
+  if (backendType.value === BACKEND_TYPE.NEZHA_V0) {
+    return config.aobobo.backendVersion || '';
+  }
+  return '';
+});
+
+const resolvedBackendVersion = computed(() => {
+  if (!props.showVersion || !props.showBackendVersion) {
+    return '';
+  }
+  const explicitVersion = props.backendVersion || config.aobobo.poweredByVersion;
+  if (explicitVersion) {
+    return formatVersionTag(explicitVersion);
+  }
+  if (hasCustomPoweredName.value) {
+    return '';
+  }
+  return resolveBackendVersionLabel(backendType.value, rawDetectedBackendVersion.value);
+});
 
 const resolvedAoboboUrl = computed(() => props.aoboboUrl
   || config.aobobo.aoboboUrl

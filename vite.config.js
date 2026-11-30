@@ -48,7 +48,7 @@ export default defineConfig({
         manualChunks(id) {
           if (id.includes('node_modules')) {
             if (id.includes('echarts-gl') || id.includes('claygl')) {
-              return 'detail-globe';
+              return 'globe-gl';
             }
             return 'vendor';
           }

@@ -9,22 +9,15 @@ export const ALIAS_CODE = {
 export const alias2code = (code) => ALIAS_CODE[code];
 
 export const locationCode2Info = (code) => {
-  const maps = {
-    ...CODE_MAPS,
-    ...(config.aobobo.customCodeMap || {}),
-  };
-  let info = maps[code];
-  const aliasCode = aliasMapping[code];
-  if (!info && aliasCode) {
-    info = maps[aliasCode];
+  const customMap = config.aobobo.customCodeMap;
+  let info = customMap?.[code] ?? CODE_MAPS[code];
+  if (!info) {
+    const aliasCode = aliasMapping[code];
+    if (aliasCode) {
+      info = customMap?.[aliasCode] ?? CODE_MAPS[aliasCode];
+    }
   }
   return info;
-};
-
-export const count2size = (count) => {
-  if (count < 3) return 4;
-  if (count < 5) return 6;
-  return 8;
 };
 
 function parseLatLng(value) {
@@ -170,10 +163,13 @@ export function clusterLocations(locations, thresholdKm = 250) {
     const onlineServers = a.servers.filter((s) => s.online === 1)
       .concat(b.servers.filter((s) => s.online === 1));
 
+    const lngDiff = ((b.lng - a.lng + 540) % 360) - 180;
+    const mergedLng = ((a.lng + lngDiff * weightB + 540) % 360) - 180;
+
     const merged = {
       key: [a.key, b.key].sort().join(','),
       lat: a.lat * weightA + b.lat * weightB,
-      lng: a.lng * weightA + b.lng * weightB,
+      lng: mergedLng,
       code: a.code,
       codes: [...a.codes, ...b.codes],
       label: [a.label, b.label].filter(Boolean).join(' / '),
