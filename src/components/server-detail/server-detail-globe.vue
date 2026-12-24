@@ -405,6 +405,14 @@ function updateBoxSize() {
   setBoxSize(rect.width, rect.height);
 }
 
+function handleVisibilityResume() {
+  if (isDeactivated.value || document.hidden) {
+    return;
+  }
+  updateBoxSize();
+  scheduleRender();
+}
+
 watch(
   () => [
     ready.value,
@@ -421,6 +429,8 @@ watch(
 );
 
 onMounted(async () => {
+  document.addEventListener('visibilitychange', handleVisibilityResume);
+  window.addEventListener('pageshow', handleVisibilityResume);
   updateBoxSize();
   if (typeof ResizeObserver !== 'undefined' && boxRef.value) {
     resizeObserver = new ResizeObserver((entries) => {
@@ -449,6 +459,8 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  document.removeEventListener('visibilitychange', handleVisibilityResume);
+  window.removeEventListener('pageshow', handleVisibilityResume);
   cancelScheduledRender();
   if (resizeObserver) {
     resizeObserver.disconnect();

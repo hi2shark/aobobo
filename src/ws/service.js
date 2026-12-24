@@ -32,7 +32,12 @@ class WSService {
     WSService.instance = this;
     this.connected = WS_CONNECTION_STATUS.DISCONNECTED;
     this.ws = undefined;
+    this.wsListeners = null;
+    this.manualClose = false;
+    this.lastConnectedAt = 0;
+    this.lastMessageAt = 0;
     this.evt = (event) => {
+      this.lastMessageAt = Date.now();
       if (this.debug) console.log('Message from server ', event.data);
       try {
         const data = JSON.parse(event.data);
@@ -49,29 +54,91 @@ class WSService {
     return this.connected === WS_CONNECTION_STATUS.CONNECTED;
   }
 
+  get isOpen() {
+    return this.ws?.readyState === WebSocket.OPEN;
+  }
+
+  isStale(maxIdleMs) {
+    if (!this.isOpen) {
+      return false;
+    }
+    return Date.now() - Math.max(this.lastConnectedAt, this.lastMessageAt) > maxIdleMs;
+  }
+
+  removeWsListeners() {
+    if (!this.ws || !this.wsListeners) {
+      return;
+    }
+    const { ws, wsListeners } = this;
+    Object.entries(wsListeners).forEach(([type, listener]) => {
+      ws.removeEventListener(type, listener);
+    });
+    this.wsListeners = null;
+  }
+
   active() {
-    if (this.connected > WS_CONNECTION_STATUS.DISCONNECTED) {
+    if (!this.manualClose && this.connected > WS_CONNECTION_STATUS.DISCONNECTED) {
       console.warn('WebSocket connection already exists or is connecting');
       return;
     }
+    this.removeWsListeners();
+    this.manualClose = false;
     this.connected = WS_CONNECTION_STATUS.CONNECTING;
-    this.ws = new WebSocket(this.$wsUrl);
-    this.ws.addEventListener('open', (event) => {
-      if (this.debug) console.log('socket connected', event);
-      this.connected = WS_CONNECTION_STATUS.CONNECTED;
-      this.$on.connect(event);
-    });
-    this.ws.addEventListener('close', (event) => {
-      if (this.debug) console.log('socket closed', event);
+    WSService.instance = this;
+    let ws;
+    try {
+      ws = new WebSocket(this.$wsUrl);
+    } catch (error) {
+      this.ws = undefined;
+      this.wsListeners = null;
       this.connected = WS_CONNECTION_STATUS.CLOSED;
-      WSService.instance = null;
-      this.$on.close(event);
-    });
-    this.ws.addEventListener('message', this.evt);
-    this.ws.addEventListener('error', (event) => {
-      console.log('socket error', event);
-      WSService.instance = null;
-      this.$on.error(event);
+      if (WSService.instance === this) {
+        WSService.instance = null;
+      }
+      this.$on.error(error);
+      return;
+    }
+    this.ws = ws;
+    this.wsListeners = {
+      open: (event) => {
+        if (this.ws !== ws) {
+          return;
+        }
+        if (this.debug) console.log('socket connected', event);
+        this.lastConnectedAt = Date.now();
+        this.connected = WS_CONNECTION_STATUS.CONNECTED;
+        this.$on.connect(event);
+      },
+      close: (event) => {
+        if (this.ws !== ws) {
+          return;
+        }
+        if (this.debug) console.log('socket closed', event);
+        this.connected = WS_CONNECTION_STATUS.CLOSED;
+        if (WSService.instance === this) {
+          WSService.instance = null;
+        }
+        this.$on.close(event, { manual: this.manualClose });
+      },
+      message: (event) => {
+        if (this.ws === ws) {
+          this.evt(event);
+        }
+      },
+      error: (event) => {
+        if (this.ws !== ws) {
+          return;
+        }
+        console.log('socket error', event);
+        this.connected = WS_CONNECTION_STATUS.CLOSED;
+        if (WSService.instance === this) {
+          WSService.instance = null;
+        }
+        this.$on.error(event);
+      },
+    };
+    Object.entries(this.wsListeners).forEach(([type, listener]) => {
+      ws.addEventListener(type, listener);
     });
   }
 
@@ -80,6 +147,7 @@ class WSService {
   }
 
   close() {
+    this.manualClose = true;
     this.ws?.close?.();
   }
 }

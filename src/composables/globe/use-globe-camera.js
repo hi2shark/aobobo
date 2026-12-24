@@ -111,17 +111,35 @@ export function useGlobeCamera({
     persistOnNextSettle = false;
   }
 
-  function restoreOrInitCamera(defaultCoord, fitDistance, minDistance = 0, maxDistance = Infinity) {
-    const saved = loadGlobeView();
-    if (saved) {
-      currentTargetCoord[0] = saved.lng;
-      currentTargetCoord[1] = saved.lat;
-      currentDistance = Math.max(minDistance, Math.min(maxDistance, saved.distance));
+  function restoreOrInitCamera(
+    defaultCoord,
+    fitDistance,
+    minDistance = 0,
+    maxDistance = Infinity,
+    options = {},
+  ) {
+    const { preserveLiveView = false } = options;
+    const [liveLng, liveLat] = currentTargetCoord;
+    const hasValidLiveView = Number.isFinite(liveLng)
+      && liveLng >= -180 && liveLng <= 180
+      && Number.isFinite(liveLat)
+      && liveLat >= -90 && liveLat <= 90
+      && Number.isFinite(currentDistance) && currentDistance > 0;
+
+    if (preserveLiveView && hasValidLiveView) {
+      currentDistance = Math.max(minDistance, Math.min(maxDistance, currentDistance));
     } else {
-      const [defaultLng, defaultLat] = defaultCoord;
-      currentTargetCoord[0] = defaultLng;
-      currentTargetCoord[1] = defaultLat;
-      currentDistance = Math.max(minDistance, Math.min(maxDistance, fitDistance));
+      const saved = loadGlobeView();
+      if (saved) {
+        currentTargetCoord[0] = saved.lng;
+        currentTargetCoord[1] = saved.lat;
+        currentDistance = Math.max(minDistance, Math.min(maxDistance, saved.distance));
+      } else {
+        const [defaultLng, defaultLat] = defaultCoord;
+        currentTargetCoord[0] = defaultLng;
+        currentTargetCoord[1] = defaultLat;
+        currentDistance = Math.max(minDistance, Math.min(maxDistance, fitDistance));
+      }
     }
     persistOnNextSettle = false;
     clearPersistFlushTimer();

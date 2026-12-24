@@ -10,6 +10,7 @@ import {
   GLOBE_ACTIVITY_SERIES_IDS,
 } from '@/utils/globe-activity-effects';
 import { projectLatLngWithFrame } from '@/utils/globe-projection';
+import { getGlobeRendererPixelRatio } from '@/utils/globe-textures';
 import config from '@/config';
 
 const ACTIVITY_EFFECT_UPDATE_MS = 1000;
@@ -439,7 +440,7 @@ export function useGlobeActivityEffects({
       return null;
     }
 
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = getGlobeRendererPixelRatio(isMobile.value);
     const width = Math.max(1, Math.round(rect.width));
     const height = Math.max(1, Math.round(rect.height));
     const pixelWidth = Math.round(width * dpr);
@@ -799,11 +800,19 @@ export function useGlobeActivityEffects({
     stopRayFadeLoop();
   }
 
-  function resetEffectsState() {
+  function resetEffectsState({ releaseCanvas = false } = {}) {
     clearActivityEffectTimer();
     stopConnectionParticleLoop();
     stopRayFadeLoop();
     clearParticleCanvas();
+    if (releaseCanvas) {
+      const canvas = particleCanvasRef.value;
+      if (canvas) {
+        canvas.width = 0;
+        canvas.height = 0;
+      }
+      particleCanvasHasContent = false;
+    }
     connectionParticles = [];
     lastRaySignature = '';
     lastConnectionParticleSignature = '';

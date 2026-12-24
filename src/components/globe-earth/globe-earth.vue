@@ -10,7 +10,7 @@
       },
     ]"
   >
-    <div v-if="!isReady" class="globe-stage-fallback" aria-hidden="true" />
+    <div v-if="!isReady || initError" class="globe-stage-fallback" aria-hidden="true" />
 
     <div
       ref="chartContainer"
@@ -87,14 +87,21 @@
     </transition>
 
     <transition name="globe-loading-fade">
-      <div v-if="!isReady" class="globe-loading">
+      <div
+        v-if="!isReady || initError"
+        class="globe-loading"
+        :class="{ 'is-error': initError }"
+      >
         <template v-if="!initError">
           <icon-loading class="spin empty-icon" />
           <span>加载地球中...</span>
         </template>
         <template v-else>
           <icon-earth class="empty-icon" />
-          <span>地球初始化失败，请刷新重试</span>
+          <span>地球画面加载失败</span>
+          <button type="button" class="globe-retry-btn" @click="handleManualRetry">
+            重新加载地球
+          </button>
         </template>
       </div>
     </transition>
@@ -133,6 +140,8 @@ import { createGlobeProjectionFrame } from '@/utils/globe-projection';
 import { formatLocationLocalTime } from '@/utils/location-time';
 import {
   getGlobeGLContext,
+  disposeGlobeGLResources,
+  inspectGlobeGLHealth,
   patchGlobeCanvasTextureCache,
   patchGlobeOrbitZoomControl,
 } from '@/utils/globe-gl';
@@ -198,6 +207,7 @@ const POPUP_OFFSET = 20;
 const INTERACTION_SETTLE_DELAY = 120;
 const READY_FRAME_BUFFER = 2;
 const GLOBE_REVEAL_DELAY = 220;
+const FOREGROUND_RECOVERY_DEDUPE_MS = 1000;
 
 function computeFitAltitude(width, height) {
   if (!width || !height) {
@@ -255,6 +265,9 @@ const focusBubbleWrapper = ref(null);
 const isReady = ref(false);
 const isGlobeVisible = ref(false);
 const initError = ref(false);
+const isActivated = ref(true);
+const isBackgroundSuspended = ref(false);
+const hasPendingDataSync = ref(false);
 const isMobile = ref(false);
 const selectedMarker = ref(null);
 const hoveredMarkerKey = ref(null);
@@ -300,12 +313,13 @@ let localTimeTimer = null;
 let resizeObserver = null;
 let pendingResizeRaf = null;
 let fitAltitude = INITIAL_POINT_OF_VIEW.altitude;
-let visibilityHandler = null;
+let lifecycleListeners = null;
 let markerUpdateHandler = null;
 let cachedContainerRect = null;
 let revealTimer = null;
 let readyFrameRafId = null;
 let initFallbackTimer = null;
+let lastForegroundRecoveryAt = -Infinity;
 
 function readThemeToken(name, fallback) {
   if (typeof window === 'undefined') {
@@ -673,21 +687,32 @@ const contextRecovery = useGlobeContextRecovery({
   isReady,
   isUserInteracting,
   getChart: () => chart,
-  onRecover: () => {
+  onRecover: (reason) => {
     try {
+      camera.syncCameraState();
       camera.flushPersistGlobeView();
-      isReady.value = false;
-      isGlobeVisible.value = false;
-      initError.value = false;
       teardownChartInstance();
-      initChart();
+      return initChart({
+        silent: isReady.value && reason !== 'manual',
+        preserveLiveView: isReady.value,
+        forceRegenerateTexture: isReady.value,
+        setErrorOnFail: false,
+      });
     } catch (error) {
       console.error('Globe context-loss recovery failed:', error);
-      initError.value = true;
-      isReady.value = true;
+      isGlobeVisible.value = false;
+      return false;
     }
   },
+  onRetriesExhausted: () => {
+    initError.value = true;
+    isGlobeVisible.value = false;
+  },
 });
+
+function handleManualRetry() {
+  contextRecovery.retryNow();
+}
 
 function stopLocalTimeTicker() {
   if (localTimeTimer) {
@@ -797,10 +822,13 @@ function setOptionPreservingView(option) {
   applyAutoRotateState();
 }
 
-function getGlobeOption() {
+function getGlobeOption({ forceRegenerateTexture = false } = {}) {
   const isLight = props.theme === 'light';
   const compact = isCompactGlobeViewport();
-  const baseTexture = getCachedGlobeOceanMap(props.theme, { isMobile: compact });
+  const baseTexture = getCachedGlobeOceanMap(props.theme, {
+    isMobile: compact,
+    forceRegenerate: forceRegenerateTexture,
+  });
 
   return {
     backgroundColor: isLight ? 'transparent' : '#020a16',
@@ -933,6 +961,32 @@ function clearRevealTimers() {
   }
 }
 
+function scheduleInitFallbackTimer() {
+  if (initFallbackTimer) {
+    window.clearTimeout(initFallbackTimer);
+  }
+  initFallbackTimer = window.setTimeout(() => {
+    initFallbackTimer = null;
+    if (!chart || initError.value || document.hidden || !isActivated.value) {
+      return;
+    }
+    if (!inspectGlobeGLHealth(chart, { requireTexture: false }).ok) {
+      contextRecovery.scheduleReinit('init-health-check');
+      return;
+    }
+    if (readyFrameRafId) {
+      cancelAnimationFrame(readyFrameRafId);
+      readyFrameRafId = null;
+    }
+    if (revealTimer) {
+      window.clearTimeout(revealTimer);
+      revealTimer = null;
+    }
+    isGlobeVisible.value = true;
+    isReady.value = true;
+  }, 2000);
+}
+
 function isGlobeTextureReady() {
   if (!chart) {
     return true;
@@ -950,8 +1004,11 @@ function isGlobeTextureReady() {
 }
 
 function showGlobeWhenReady(bufferFrames) {
+  if (readyFrameRafId) {
+    cancelAnimationFrame(readyFrameRafId);
+  }
   readyFrameRafId = null;
-  if (!chart) {
+  if (!chart || document.hidden || !isActivated.value) {
     return;
   }
 
@@ -998,6 +1055,9 @@ function applyThemeToGlobe() {
   effects.startRayFadeLoop();
   if (effects.isEffectsPaused()) {
     effects.setActivityEffectsPaused(true);
+  }
+  if (isBackgroundSuspended.value) {
+    effects.pauseLoopsForBackground();
   }
 }
 
@@ -1330,6 +1390,10 @@ function updateViewportMode() {
 }
 
 function handleResize() {
+  if (document.hidden || !isActivated.value || isBackgroundSuspended.value) {
+    return;
+  }
+
   updateViewportMode();
 
   if (!chart || !chartContainer.value) {
@@ -1391,63 +1455,225 @@ function scheduleHandleResize() {
   });
 }
 
-function handleVisibilityChange() {
-  if (!chart) {
+function suspendGlobeForBackground() {
+  contextRecovery.noteHidden();
+  if (isBackgroundSuspended.value) {
     return;
   }
 
-  if (document.hidden) {
-    stopLocalTimeTicker();
-    effects.pauseLoopsForBackground();
-    camera.cancelViewAnimation();
+  stopLocalTimeTicker();
+  clearRevealTimers();
+  clearInteractionSettleTimer();
+  camera.syncCameraState();
+  camera.flushPersistGlobeView();
+  camera.cancelViewAnimation();
+  camera.unbindWindowPointerRelease();
+  isUserDragging.value = false;
+  isUserInteracting.value = false;
+  // Suspension ends any in-flight drag/settle; otherwise the cleared settle
+  // timer would leave marker particles and auto-rotation paused after resume.
+  isMarkerAnimationSuspended.value = false;
+  effects.setActivityEffectsPaused(true);
+  effects.pauseLoopsForBackground();
+
+  const zr = chart?.getZr?.();
+  zr?.animation?.pause?.();
+  zr?.animation?.stop?.();
+  isBackgroundSuspended.value = true;
+}
+
+function resumeGlobeFromBackground(trigger, { forceRebuild = false } = {}) {
+  if (document.hidden || !isActivated.value || !chartContainer.value) {
     return;
   }
 
-  if (contextRecovery.checkAndRecoverIfLost('visibility')) {
-    return;
-  }
+  const wasSuspended = isBackgroundSuspended.value;
+  isBackgroundSuspended.value = false;
+  const hiddenDuration = contextRecovery.consumeHiddenDuration();
+  const health = inspectGlobeGLHealth(chart, { requireTexture: isReady.value });
+  const hasPendingRebuild = contextRecovery.hasPendingRebuild();
+  const shouldForceMobileRebuild = contextRecovery.shouldForceMobileBackgroundRebuild(hiddenDuration);
+  const now = performance.now();
 
-  // GL context is healthy: do a lightweight resize & resume instead of tearing
-  // down and rebuilding the entire globe with `notMerge: true`.
-  scheduleNextLocalTimeTick();
-  nextTick(() => {
-    if (!chart || !chartContainer.value) {
+  let rebuildReason = health.reason || 'resume-health-check';
+  if (forceRebuild) {
+    rebuildReason = 'pageshow-persisted';
+  } else if (hasPendingRebuild) {
+    rebuildReason = 'pending-rebuild';
+  } else if (shouldForceMobileRebuild) {
+    rebuildReason = 'mobile-background-timeout';
+  } else if (!chart) {
+    rebuildReason = 'missing-chart';
+  } else if (initError.value) {
+    rebuildReason = 'init-error';
+  }
+  const shouldRebuild = Boolean(
+    forceRebuild
+    || hasPendingRebuild
+    || shouldForceMobileRebuild
+    || !chart
+    || initError.value
+    || !health.ok,
+  );
+
+  if (shouldRebuild) {
+    if (
+      !forceRebuild
+      && !wasSuspended
+      && chart
+      && inspectGlobeGLHealth(chart, { requireTexture: false }).ok
+      && now - lastForegroundRecoveryAt < FOREGROUND_RECOVERY_DEDUPE_MS
+    ) {
       return;
     }
+    lastForegroundRecoveryAt = now;
+    contextRecovery.triggerRecoveryNow(rebuildReason);
+    return;
+  }
+
+  try {
+    const zr = chart.getZr?.();
+    zr?.animation?.resume?.();
+    zr?.wakeUp?.();
+
     cachedContainerRect = chartContainer.value.getBoundingClientRect();
     chart.resize();
+
+    if (appliedTheme !== props.theme || appliedCompactMode !== isCompactGlobeViewport()) {
+      refreshThemePalette();
+      applyThemeToGlobe();
+    } else {
+      attachMarkerUpdateListener();
+      applyAutoRotateState();
+    }
+
+    // CanvasPainter.resize() is a no-op for unchanged dimensions; explicitly
+    // repaint WebGL after waking a context that rendered its last frame hours ago.
+    chart.getZr?.()?.refreshImmediately?.();
+    effects.setActivityEffectsPaused(isMarkerAnimationSuspended.value);
+
     const frame = createCurrentProjectionFrame();
-    if (frame) {
-      markers.updateMarkerPositions(frame);
+    hasPendingDataSync.value = false;
+    reconcileActiveMarkers(markerData.value);
+    markers.syncMarkers(frame);
+    effects.rebuildConnectionParticles(false);
+    effects.scheduleActivitySeriesUpdate(false);
+    nextTick(() => {
+      updatePopupPosition();
+      updateFocusBubblePosition();
+    });
+
+    if (!isReady.value || !isGlobeVisible.value) {
+      showGlobeWhenReady(READY_FRAME_BUFFER);
+      scheduleInitFallbackTimer();
     }
     effects.applyRayFadeUniforms();
     effects.resumeLoopsIfNeeded();
-    effects.scheduleActivitySeriesUpdate(false);
-  });
+    scheduleNextLocalTimeTick();
+    contextRecovery.scheduleHealthCheck();
+    contextRecovery.schedulePostResumeChecks();
+  } catch {
+    contextRecovery.triggerRecoveryNow(`resume-error:${trigger}`);
+  }
+}
+
+function handleVisibilityChange() {
+  if (document.hidden) {
+    suspendGlobeForBackground();
+    return;
+  }
+  resumeGlobeFromBackground('visibilitychange');
+}
+
+function handlePageShow(event) {
+  if (event?.persisted) {
+    resumeGlobeFromBackground('pageshow', { forceRebuild: true });
+    return;
+  }
+  if (
+    !document.hidden
+    && isActivated.value
+    && !isBackgroundSuspended.value
+    && !contextRecovery.hasPendingRebuild()
+    && !initError.value
+    && (isGlobeVisible.value || readyFrameRafId !== null)
+    && inspectGlobeGLHealth(chart, { requireTexture: isReady.value }).ok
+  ) {
+    return;
+  }
+  resumeGlobeFromBackground('pageshow');
+}
+
+function handlePageHide() {
+  suspendGlobeForBackground();
+}
+
+function handleDocumentFreeze() {
+  suspendGlobeForBackground();
+}
+
+function handleDocumentResume() {
+  resumeGlobeFromBackground('resume');
+}
+
+function handleWindowFocus() {
+  if (document.hidden || !isActivated.value) {
+    return;
+  }
+  if (
+    !isBackgroundSuspended.value
+    && !contextRecovery.hasPendingRebuild()
+    && !initError.value
+    && (isGlobeVisible.value || readyFrameRafId !== null)
+    && inspectGlobeGLHealth(chart, { requireTexture: isReady.value }).ok
+  ) {
+    return;
+  }
+  resumeGlobeFromBackground('focus');
 }
 
 function attachLifecycleListeners() {
-  if (visibilityHandler) {
-    document.removeEventListener('visibilitychange', visibilityHandler);
+  if (lifecycleListeners) {
+    return;
   }
-  visibilityHandler = handleVisibilityChange;
-  document.addEventListener('visibilitychange', visibilityHandler);
+  lifecycleListeners = {
+    visibilityChange: handleVisibilityChange,
+    pageShow: handlePageShow,
+    pageHide: handlePageHide,
+    freeze: handleDocumentFreeze,
+    resume: handleDocumentResume,
+    focus: handleWindowFocus,
+  };
+  document.addEventListener('visibilitychange', lifecycleListeners.visibilityChange);
+  document.addEventListener('freeze', lifecycleListeners.freeze);
+  document.addEventListener('resume', lifecycleListeners.resume);
+  window.addEventListener('pageshow', lifecycleListeners.pageShow);
+  window.addEventListener('pagehide', lifecycleListeners.pageHide);
+  window.addEventListener('focus', lifecycleListeners.focus);
 }
 
 function detachLifecycleListeners() {
-  if (visibilityHandler) {
-    document.removeEventListener('visibilitychange', visibilityHandler);
-    visibilityHandler = null;
+  if (!lifecycleListeners) {
+    return;
   }
+  document.removeEventListener('visibilitychange', lifecycleListeners.visibilityChange);
+  document.removeEventListener('freeze', lifecycleListeners.freeze);
+  document.removeEventListener('resume', lifecycleListeners.resume);
+  window.removeEventListener('pageshow', lifecycleListeners.pageShow);
+  window.removeEventListener('pagehide', lifecycleListeners.pageHide);
+  window.removeEventListener('focus', lifecycleListeners.focus);
+  lifecycleListeners = null;
 }
 
-function teardownChartInstance() {
+function teardownChartInstance({ releaseParticleCanvas = false } = {}) {
   contextRecovery.detachContextLossListeners();
+  contextRecovery.stopHealthCheck();
+  contextRecovery.stopPostResumeChecks();
   clearRevealTimers();
   clearInteractionSettleTimer();
   camera.cancelViewAnimation();
   camera.unbindWindowPointerRelease();
-  effects.resetEffectsState();
+  effects.resetEffectsState({ releaseCanvas: releaseParticleCanvas });
 
   if (ignoreClickTimer) {
     window.clearTimeout(ignoreClickTimer);
@@ -1456,6 +1682,7 @@ function teardownChartInstance() {
   ignoreNextGlobeClick = false;
   isUserDragging.value = false;
   isUserInteracting.value = false;
+  isMarkerAnimationSuspended.value = false;
 
   if (markerUpdateHandler && orbitControl) {
     orbitControl.off('update', markerUpdateHandler);
@@ -1472,20 +1699,28 @@ function teardownChartInstance() {
   }
 
   markers.clearMarkers();
-
-  if (chart) {
-    chart.dispose();
-    chart = null;
-  }
-
+  disposeGlobeGLResources(chart);
+  chart = null;
   orbitControl = null;
   cachedContainerRect = null;
+  isGlobeVisible.value = false;
 }
 
-function initChart() {
+function initChart({
+  silent = false,
+  preserveLiveView = false,
+  forceRegenerateTexture = false,
+  setErrorOnFail = false,
+} = {}) {
   if (!chartContainer.value) {
-    return;
+    return false;
   }
+
+  if (!silent) {
+    isReady.value = false;
+  }
+  initError.value = false;
+  isGlobeVisible.value = false;
 
   try {
     refreshThemePalette();
@@ -1494,34 +1729,34 @@ function initChart() {
     const fitDistance = GLOBE_RADIUS * fitAltitude;
     const minDistance = isMobile.value ? MOBILE_MIN_VIEW_DISTANCE : GLOBE_RADIUS * 0.5;
     const maxDistance = Math.max(360, fitDistance * 1.5);
-    camera.restoreOrInitCamera(getDefaultTargetCoord(), fitDistance, minDistance, maxDistance);
+    camera.restoreOrInitCamera(
+      getDefaultTargetCoord(),
+      fitDistance,
+      minDistance,
+      maxDistance,
+      { preserveLiveView },
+    );
 
     appliedTheme = props.theme;
     appliedCompactMode = isCompactGlobeViewport();
 
     chart = initECharts(chartContainer.value, null, {
       renderer: 'canvas',
-      devicePixelRatio: getGlobeRendererPixelRatio(),
+      devicePixelRatio: getGlobeRendererPixelRatio(isMobile.value),
     });
 
-    chart.setOption(getGlobeOption(), { notMerge: true });
+    chart.setOption(getGlobeOption({ forceRegenerateTexture }), { notMerge: true });
+    const initialHealth = inspectGlobeGLHealth(chart, { requireTexture: false });
+    if (!initialHealth.ok) {
+      throw new Error(`Globe WebGL initialization failed: ${initialHealth.reason}`);
+    }
+
     effects.syncLastRaySignature();
     effects.applyRayFadeUniforms();
     sharpenGlobeTextures();
     syncCoastlineDepth();
 
     chart.on('finished', syncCoastlineDepth);
-    showGlobeWhenReady(READY_FRAME_BUFFER);
-    initFallbackTimer = window.setTimeout(() => {
-      initFallbackTimer = null;
-      if (revealTimer) {
-        window.clearTimeout(revealTimer);
-        revealTimer = null;
-      }
-      isGlobeVisible.value = true;
-      isReady.value = true;
-    }, 2000);
-
     getOrbitControl();
 
     chartContainer.value.addEventListener('click', handleContainerClick);
@@ -1529,8 +1764,8 @@ function initChart() {
     chartContainer.value.addEventListener('wheel', handleContainerWheel, { passive: false, capture: true });
     chartContainer.value.addEventListener('mousewheel', handleContainerWheel, { passive: false, capture: true });
 
-    attachLifecycleListeners();
     markers.attachListeners();
+    reconcileActiveMarkers(markerData.value);
     markers.syncMarkers(createCurrentProjectionFrame());
 
     const control = getOrbitControl();
@@ -1542,18 +1777,25 @@ function initChart() {
     attachMarkerUpdateListener();
     contextRecovery.attachContextLossListeners();
     effects.rebuildConnectionParticles(true);
+    effects.setActivityEffectsPaused(isMarkerAnimationSuspended.value);
     effects.startRayFadeLoop();
+    applyAutoRotateState();
+    showGlobeWhenReady(READY_FRAME_BUFFER);
+
+    scheduleInitFallbackTimer();
+
+    return true;
   } catch (error) {
     console.error('Globe initialization failed:', error);
-    initError.value = true;
+    if (setErrorOnFail) {
+      initError.value = true;
+    }
+    teardownChartInstance();
+    return false;
   }
 }
 
-watch(markerData, (nextMarkers) => {
-  if (!chart) {
-    return;
-  }
-
+function reconcileActiveMarkers(nextMarkers) {
   if (selectedMarker.value) {
     const nextSelected = nextMarkers.find((marker) => marker.key === selectedMarker.value.key);
     if (nextSelected) {
@@ -1571,7 +1813,18 @@ watch(markerData, (nextMarkers) => {
       clearFocusBubble();
     }
   }
+}
 
+watch(markerData, (nextMarkers) => {
+  if (document.hidden || isBackgroundSuspended.value || !isActivated.value) {
+    hasPendingDataSync.value = true;
+    return;
+  }
+  if (!chart) {
+    return;
+  }
+
+  reconcileActiveMarkers(nextMarkers);
   markers.syncMarkers(createCurrentProjectionFrame());
   effects.scheduleActivitySeriesUpdate(false);
   nextTick(() => {
@@ -1581,27 +1834,34 @@ watch(markerData, (nextMarkers) => {
 });
 
 watch(() => config.aobobo.globeActivityEffects, () => {
-  if (!chart) {
+  if (!chart || document.hidden || isBackgroundSuspended.value || !isActivated.value) {
+    hasPendingDataSync.value = true;
     return;
   }
   effects.scheduleActivitySeriesUpdate(true);
 });
 
 watch(() => config.aobobo.globeConnParticleDirection, () => {
-  if (!chart) {
+  if (!chart || document.hidden || isBackgroundSuspended.value || !isActivated.value) {
+    hasPendingDataSync.value = true;
     return;
   }
   effects.rebuildConnectionParticles(true);
 });
 
 watch(() => props.showConnParticles, () => {
-  if (!chart) {
+  if (!chart || document.hidden || isBackgroundSuspended.value || !isActivated.value) {
+    hasPendingDataSync.value = true;
     return;
   }
   effects.rebuildConnectionParticles(true);
 });
 
 watch(() => props.showNetRays, () => {
+  if (document.hidden || isBackgroundSuspended.value || !isActivated.value) {
+    hasPendingDataSync.value = true;
+    return;
+  }
   effects.handleNetRaysToggle();
 });
 
@@ -1618,6 +1878,10 @@ watch(() => props.rotateSpeed, (value) => {
 
 watch(() => props.theme, () => {
   refreshThemePalette();
+  if (document.hidden || isBackgroundSuspended.value || !isActivated.value) {
+    hasPendingDataSync.value = true;
+    return;
+  }
   applyThemeToGlobe();
   markers.syncMarkers(createCurrentProjectionFrame());
   effects.rebuildConnectionParticles(true);
@@ -1637,6 +1901,9 @@ watch(
     isMobile,
   ],
   () => {
+    if (document.hidden || isBackgroundSuspended.value || !isActivated.value) {
+      return;
+    }
     markers.syncMarkerElementState();
     applyAutoRotateState();
     nextTick(() => {
@@ -1664,12 +1931,12 @@ watch(hoveredMarker, () => {
 
 function ready() {
   return new Promise((resolve) => {
-    if (isReady.value) {
+    if (isReady.value && !initError.value && chart) {
       resolve();
       return;
     }
-    const unwatch = watch(isReady, (value) => {
-      if (value) {
+    const unwatch = watch([isReady, initError], ([value, failed]) => {
+      if (value && !failed && chart) {
         unwatch();
         resolve();
       }
@@ -1689,8 +1956,22 @@ defineExpose({
 onMounted(() => {
   updateViewportMode();
   contextRecovery.setGuardsActive(true);
-  initChart();
-  contextRecovery.scheduleHealthCheck();
+  attachLifecycleListeners();
+  if (document.hidden) {
+    suspendGlobeForBackground();
+  } else {
+    const ok = initChart({
+      silent: false,
+      preserveLiveView: false,
+      forceRegenerateTexture: false,
+      setErrorOnFail: false,
+    });
+    if (ok) {
+      contextRecovery.scheduleHealthCheck();
+    } else {
+      contextRecovery.reportInitFailure('initial-init');
+    }
+  }
   window.addEventListener('resize', scheduleHandleResize);
 
   if (typeof ResizeObserver !== 'undefined' && chartContainer.value) {
@@ -1700,65 +1981,25 @@ onMounted(() => {
 });
 
 onActivated(() => {
+  isActivated.value = true;
   updateViewportMode();
   contextRecovery.setGuardsActive(true);
 
   nextTick(() => {
-    if (!chartContainer.value) {
-      return;
-    }
-
-    if (contextRecovery.checkAndRecoverIfLost('activated')) {
-      return;
-    }
-
-    if (!chart) {
-      initChart();
-      contextRecovery.scheduleHealthCheck();
-      return;
-    }
-
-    const { clientWidth, clientHeight } = chartContainer.value;
-    if (clientWidth > 0 && clientHeight > 0) {
-      cachedContainerRect = chartContainer.value.getBoundingClientRect();
-      chart.resize();
-
-      if (appliedTheme !== props.theme || appliedCompactMode !== isCompactGlobeViewport()) {
-        refreshThemePalette();
-        applyThemeToGlobe();
-      } else {
-        attachMarkerUpdateListener();
-        applyAutoRotateState();
-        effects.applyRayFadeUniforms();
-      }
-
-      const frame = createCurrentProjectionFrame();
-      markers.syncMarkers(frame);
-      updatePopupPosition();
-      updateFocusBubblePosition();
-      effects.rebuildConnectionParticles(false);
-      effects.resumeLoopsIfNeeded();
-      effects.scheduleActivitySeriesUpdate(false);
-    }
-
-    scheduleNextLocalTimeTick();
-    contextRecovery.scheduleHealthCheck();
+    resumeGlobeFromBackground('activated');
   });
 });
 
 onDeactivated(() => {
-  camera.flushPersistGlobeView();
-  camera.cancelViewAnimation();
-  camera.unbindWindowPointerRelease();
-  stopLocalTimeTicker();
-  contextRecovery.setGuardsActive(false);
   clearInteractionSettleTimer();
-  clearRevealTimers();
-  effects.pauseLoopsForBackground();
   clearFocusBubble();
+  isActivated.value = false;
+  suspendGlobeForBackground();
+  contextRecovery.setGuardsActive(false);
 });
 
 onUnmounted(() => {
+  isActivated.value = false;
   camera.flushPersistGlobeView();
   camera.cleanupCamera();
 
@@ -1777,7 +2018,7 @@ onUnmounted(() => {
     resizeObserver = null;
   }
 
-  teardownChartInstance();
+  teardownChartInstance({ releaseParticleCanvas: true });
   clearFocusBubble();
 });
 </script>
@@ -1869,6 +2110,36 @@ onUnmounted(() => {
 
   .spin {
     animation: spin 1s linear infinite;
+  }
+
+  &.is-error {
+    // Keep the terminal error card and retry button above mobile popups.
+    z-index: 23;
+  }
+
+  .globe-retry-btn {
+    padding: 8px 16px;
+    border: 1px solid var(--button-subtle-border);
+    border-radius: 8px;
+    background: var(--button-subtle-bg);
+    color: var(--accent-primary);
+    font: inherit;
+    font-size: 13px;
+    line-height: 1.4;
+    cursor: pointer;
+    transition:
+      border-color 0.18s ease,
+      background-color 0.18s ease,
+      color 0.18s ease;
+
+    &:hover {
+      border-color: var(--accent-primary);
+    }
+
+    &:focus-visible {
+      outline: 2px solid var(--accent-primary);
+      outline-offset: 2px;
+    }
   }
 }
 

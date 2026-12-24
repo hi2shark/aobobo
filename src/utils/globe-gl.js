@@ -1,7 +1,8 @@
 // Helpers to detect WebGL context loss on echarts-gl globes.
 //
-// echarts-gl renders to an offscreen canvas whose WebGL context lives at
-// chart → component views → globe view → viewGL → layer → renderer. Mobile
+// echarts-gl renders to a canvas whose WebGL context lives at
+// chart → globe coordinate system → viewGL → layer → renderer (the GlobeView
+// itself does not expose viewGL in 2.1.0). Mobile
 // browsers drop that context after backgrounding / under memory pressure, and
 // the only reliable recovery is to recreate the echarts instance (a plain
 // setOption cannot re-upload textures on a dead context).
@@ -12,25 +13,73 @@
 // throwing.
 
 /**
+ * Resolve the actual echarts-gl LayerGL. In echarts-gl 2.1.0 GlobeView does
+ * not expose `viewGL`; the coordinate system owns it instead. The remaining
+ * paths cover alternate zrender/claygl layouts and future internal changes.
+ * @param {object | null | undefined} chart echarts instance
+ * @returns {object | null} LayerGL instance
+ */
+export function getGlobeGLLayer(chart) {
+  if (!chart) {
+    return null;
+  }
+
+  const hasRenderer = (layer) => Boolean(layer?.renderer);
+
+  try {
+    const coordinateLayer = chart.getModel?.()?.getComponent?.('globe')
+      ?.coordinateSystem?.viewGL?.layer;
+    if (hasRenderer(coordinateLayer)) {
+      return coordinateLayer;
+    }
+
+    const internalLayers = chart.getZr?.()?.__egl?._layers;
+    const layerValues = internalLayers instanceof Map
+      ? Array.from(internalLayers.values())
+      : Object.values(internalLayers || {});
+    const internalLayer = layerValues.find(hasRenderer);
+    if (internalLayer) {
+      return internalLayer;
+    }
+
+    let painterLayer = null;
+    chart.getZr?.()?.painter?.eachOtherLayer?.((layer) => {
+      if (!painterLayer && hasRenderer(layer)) {
+        painterLayer = layer;
+      }
+    });
+    if (painterLayer) {
+      return painterLayer;
+    }
+
+    const views = chart._componentsViews;
+    if (Array.isArray(views)) {
+      const componentLayer = views
+        .map((view) => view?._control?.viewGL?.layer || view?.viewGL?.layer)
+        .find(hasRenderer);
+      if (componentLayer) {
+        return componentLayer;
+      }
+    }
+  } catch {
+    // Internal APIs may change; callers treat an unresolved layer as unhealthy.
+  }
+
+  return null;
+}
+
+/** @param {object | null | undefined} chart echarts instance */
+export function getGlobeRenderer(chart) {
+  return getGlobeGLLayer(chart)?.renderer || null;
+}
+
+/**
  * Resolve the WebGL rendering context behind an echarts-gl chart instance.
  * @param {object | null | undefined} chart echarts instance
  * @returns {WebGLRenderingContext | WebGL2RenderingContext | null}
  */
 export function getGlobeGLContext(chart) {
-  if (!chart) {
-    return null;
-  }
-  try {
-    const views = chart._componentsViews;
-    if (!Array.isArray(views)) {
-      return null;
-    }
-    return views
-      .map((view) => view?.viewGL?.layer?.renderer?.gl)
-      .find((gl) => Boolean(gl)) || null;
-  } catch {
-    return null;
-  }
+  return getGlobeRenderer(chart)?.gl || null;
 }
 
 /**
@@ -40,30 +89,112 @@ export function getGlobeGLContext(chart) {
  * @returns {HTMLCanvasElement | null}
  */
 export function getGlobeGLCanvas(chart) {
-  if (!chart) {
-    return null;
-  }
-  try {
-    const views = chart._componentsViews;
-    if (!Array.isArray(views)) {
-      return null;
-    }
-    return views
-      .map((view) => view?.viewGL?.layer?.renderer?.canvas)
-      .find((canvas) => Boolean(canvas)) || null;
-  } catch {
-    return null;
-  }
+  return getGlobeRenderer(chart)?.canvas || null;
 }
 
 /**
- * Whether the globe's WebGL context has been lost.
+ * Whether the globe's WebGL context has been lost. Missing renderer/context
+ * is reported separately by inspectGlobeGLHealth.
  * @param {object | null | undefined} chart echarts instance
  * @returns {boolean}
  */
 export function isGlobeGLContextLost(chart) {
   const gl = getGlobeGLContext(chart);
   return Boolean(gl && typeof gl.isContextLost === 'function' && gl.isContextLost());
+}
+
+/**
+ * Inspect renderer, framebuffer and earth texture health without mutating
+ * claygl's texture cache. A restored context can still contain invalid cached
+ * GPU handles even though isContextLost() already returns false.
+ * @param {object | null | undefined} chart echarts instance
+ * @param {{ requireTexture?: boolean }} [options]
+ * @returns {{ ok: boolean, reason: string | null }}
+ */
+export function inspectGlobeGLHealth(chart, { requireTexture = true } = {}) {
+  if (!chart) {
+    return { ok: false, reason: 'no-chart' };
+  }
+
+  try {
+    const renderer = getGlobeRenderer(chart);
+    const gl = renderer?.gl;
+    if (!renderer || !gl) {
+      return { ok: false, reason: 'no-renderer' };
+    }
+    if (typeof gl.isContextLost === 'function' && gl.isContextLost()) {
+      return { ok: false, reason: 'context-lost' };
+    }
+
+    const { canvas } = renderer;
+    if (!canvas || !canvas.isConnected || canvas.width <= 0 || canvas.height <= 0) {
+      return { ok: false, reason: 'canvas-invalid' };
+    }
+
+    if (requireTexture) {
+      const globeModel = chart.getModel?.()?.getComponent?.('globe');
+      const globeView = globeModel && chart.getViewOfComponentModel?.(globeModel);
+      const diffuseMap = globeView?._earthMesh?.material?.get?.('diffuseMap');
+      if (!diffuseMap || !diffuseMap.isRenderable?.()) {
+        return { ok: false, reason: 'texture-missing' };
+      }
+
+      // Read-only lookup: cache.use() would switch the active GPU cache.
+      const webglTex = diffuseMap._cache?._caches?.[renderer.__uid__]?.webgl_texture;
+      if (webglTex && typeof gl.isTexture === 'function' && !gl.isTexture(webglTex)) {
+        return { ok: false, reason: 'texture-invalid' };
+      }
+    }
+
+    return { ok: true, reason: null };
+  } catch {
+    return { ok: false, reason: 'inspection-failed' };
+  }
+}
+
+/**
+ * Dispose while the GL context is still alive so claygl can delete GPU
+ * resources, then explicitly release the context slot and framebuffer memory.
+ * @param {object | null | undefined} chart echarts instance
+ */
+export function disposeGlobeGLResources(chart) {
+  if (!chart) {
+    return;
+  }
+
+  let renderer = null;
+  let gl = null;
+  let canvas = null;
+  try {
+    renderer = getGlobeRenderer(chart);
+    gl = renderer?.gl || null;
+    canvas = renderer?.canvas || null;
+  } catch {
+    // Continue with chart.dispose() even when internal discovery fails.
+  }
+
+  try {
+    chart.dispose();
+  } catch {
+    // Disposal must remain best-effort during teardown/recovery.
+  }
+
+  try {
+    if (gl && !gl.isContextLost?.()) {
+      gl.getExtension?.('WEBGL_lose_context')?.loseContext?.();
+    }
+  } catch {
+    // Context release is best-effort.
+  }
+
+  try {
+    if (canvas) {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+  } catch {
+    // A detached/already disposed canvas may reject dimension changes.
+  }
 }
 
 /**

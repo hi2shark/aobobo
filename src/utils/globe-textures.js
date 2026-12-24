@@ -3,11 +3,21 @@ import { getLandPolygonsData } from './globe-land-polygons.js';
 const BASE_TEXTURE_WIDTH = 4096;
 const MOBILE_TEXTURE_WIDTH = 2048;
 const MIN_TEXTURE_WIDTH = 2048;
-const MAX_RENDERER_PIXEL_RATIO = 2;
+export const MAX_RENDERER_PIXEL_RATIO_DESKTOP = 2;
+export const MAX_RENDERER_PIXEL_RATIO_MOBILE = 1.5;
 
 let cachedMaxTextureSize = null;
 let cachedNoiseCanvas = null;
-const cachedOceanMaps = new Map();
+let cachedOceanMaps = null;
+
+function releaseCanvas(canvas) {
+  if (!canvas) {
+    return;
+  }
+  canvas.width = 0;
+  canvas.height = 0;
+  delete canvas.__textureid__;
+}
 
 export const THEME_COLORS = {
   light: {
@@ -62,26 +72,30 @@ function getMaxTextureSize() {
 
   if (!gl) {
     cachedMaxTextureSize = BASE_TEXTURE_WIDTH;
-    return cachedMaxTextureSize;
+  } else {
+    cachedMaxTextureSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) || BASE_TEXTURE_WIDTH;
+
+    const loseContext = gl.getExtension('WEBGL_lose_context');
+    if (loseContext) {
+      loseContext.loseContext();
+    }
   }
 
-  cachedMaxTextureSize = gl.getParameter(gl.MAX_TEXTURE_SIZE) || BASE_TEXTURE_WIDTH;
-
-  const loseContext = gl.getExtension('WEBGL_lose_context');
-  if (loseContext) {
-    loseContext.loseContext();
-  }
-
+  canvas.width = 0;
+  canvas.height = 0;
   return cachedMaxTextureSize;
 }
 
-export function getGlobeRendererPixelRatio() {
+export function getGlobeRendererPixelRatio(isMobile = false) {
   if (typeof window === 'undefined') {
     return 1;
   }
 
   const dpr = Number(window.devicePixelRatio) || 1;
-  return Math.min(Math.max(dpr, 1), MAX_RENDERER_PIXEL_RATIO);
+  const maxPixelRatio = isMobile
+    ? MAX_RENDERER_PIXEL_RATIO_MOBILE
+    : MAX_RENDERER_PIXEL_RATIO_DESKTOP;
+  return Math.min(Math.max(dpr, 1), maxPixelRatio);
 }
 
 export function getPreferredGlobeTextureSize(options = {}) {
@@ -254,12 +268,26 @@ export function createGlobeOceanMap(theme = 'dark', textureSize = getPreferredGl
  * 模块级纹理缓存：避免组件 remount 或 WebGL 上下文恢复时重复绘制 4096×2048 画布。
  */
 export function getCachedGlobeOceanMap(theme = 'dark', options = {}) {
+  const { forceRegenerate = false } = options;
   const textureSize = getPreferredGlobeTextureSize(options);
   const cacheKey = `${theme}-${textureSize.width}`;
-  if (!cachedOceanMaps.has(cacheKey)) {
-    cachedOceanMaps.set(cacheKey, createGlobeOceanMap(theme, textureSize));
+  if (!cachedOceanMaps || cachedOceanMaps.key !== cacheKey || forceRegenerate) {
+    if (cachedOceanMaps) {
+      releaseCanvas(cachedOceanMaps.canvas);
+    }
+    cachedOceanMaps = {
+      key: cacheKey,
+      canvas: createGlobeOceanMap(theme, textureSize),
+    };
   }
-  return cachedOceanMaps.get(cacheKey);
+  return cachedOceanMaps.canvas;
+}
+
+export function clearCachedGlobeOceanMaps() {
+  if (cachedOceanMaps) {
+    releaseCanvas(cachedOceanMaps.canvas);
+    cachedOceanMaps = null;
+  }
 }
 
 export default getCachedGlobeOceanMap;
